@@ -1,0 +1,95 @@
+{
+  "onnx_file": "mine_yolo11s_960_fp32.onnx",
+  "onnx_mb": 36.35,
+  "imgsz": 960,
+  "iou_thr": 0.45,
+  "class_names": {
+    "0": "large_coal",
+    "1": "gp_normal",
+    "2": "gp_abnormal",
+    "3": "gp_90_abnormal",
+    "4": "shearer",
+    "5": "miner_normal",
+    "6": "miner_lean",
+    "7": "miner_tumble",
+    "8": "miner_climb"
+  },
+  "calibrated_thresholds": {
+    "large_coal": 0.25,
+    "gp_normal": 0.45,
+    "gp_abnormal": 0.5,
+    "gp_90_abnormal": 0.3,
+    "shearer": 0.25,
+    "miner_normal": 0.5,
+    "miner_lean": 0.25,
+    "miner_tumble": 0.3,
+    "miner_climb": 0.35
+  },
+  "calibration_details_internal_val": {
+    "large_coal": {
+      "threshold": 0.25,
+      "P": 0.7023,
+      "R": 0.3448,
+      "F1": 0.4626,
+      "mode": "box"
+    },
+    "gp_normal": {
+      "threshold": 0.45,
+      "P": 0.8844,
+      "R": 0.9563,
+      "F1": 0.9189,
+      "mode": "image"
+    },
+    "gp_abnormal": {
+      "threshold": 0.5,
+      "P": 1.0,
+      "R": 0.9286,
+      "F1": 0.963,
+      "mode": "image"
+    },
+    "gp_90_abnormal": {
+      "threshold": 0.3,
+      "P": 0.451,
+      "R": 0.2771,
+      "F1": 0.3433,
+      "mode": "image"
+    },
+    "shearer": {
+      "threshold": 0.25,
+      "P": 0.951,
+      "R": 0.447,
+      "F1": 0.6082,
+      "mode": "image"
+    },
+    "miner_normal": {
+      "threshold": 0.5,
+      "P": 0.6927,
+      "R": 0.8061,
+      "F1": 0.7451,
+      "mode": "image"
+    },
+    "miner_lean": {
+      "threshold": 0.25,
+      "P": 0.6413,
+      "R": 0.5268,
+      "F1": 0.5784,
+      "mode": "image"
+    },
+    "miner_tumble": {
+      "threshold": 0.3,
+      "P": 1.0,
+      "R": 0.9412,
+      "F1": 0.9697,
+      "mode": "image"
+    },
+    "miner_climb": {
+      "threshold": 0.35,
+      "P": 0.9167,
+      "R": 0.2558,
+      "F1": 0.4,
+      "mode": "image"
+    }
+  },
+  "cpu_ort_median_ms": 395.4,
+  "cpu_ort_mean_ms": 421.0
+}

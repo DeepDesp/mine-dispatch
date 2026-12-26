@@ -14,6 +14,18 @@
         <span class="state-text" id="state_text"><span class="dot"></span>正在连接服务…</span>
       </div>
       <nav class="top-links">
+        <div class="shortcuts-wrap">
+          <button type="button" class="text-link" id="toggle_shortcuts" aria-expanded="false" aria-controls="shortcuts_pop">快捷键</button>
+          <div class="shortcuts-pop" id="shortcuts_pop" role="tooltip" hidden>
+            <div class="shortcuts-pop-title">键盘快捷操作</div>
+            <div class="shortcut-row"><kbd>↑</kbd> <kbd>↓</kbd><span>切换上下一条监控事件</span></div>
+            <div class="shortcut-row"><kbd>B</kbd><span>提亮 / 恢复暗部画面</span></div>
+            <div class="shortcut-row"><kbd>H</kbd><span>显示 / 隐藏 AI 标注框</span></div>
+            <div class="shortcut-row"><kbd>Z</kbd><span>打开 / 关闭全屏大图对照</span></div>
+            <div class="shortcut-row"><kbd>1</kbd> <kbd>2</kbd><span>切换 事件复核 / 人员 Todo</span></div>
+            <div class="shortcut-row"><kbd>Esc</kbd><span>关闭弹窗或说明</span></div>
+          </div>
+        </div>
         <button type="button" class="text-link" id="open_history">历史工单</button>
       </nav>
     </div>
@@ -33,14 +45,20 @@
         <div class="section-block">
           <div class="form-grid">
             <div class="field">
-              <div class="field-head"><span>监控图像</span></div>
-              <div class="picker-row">
-                <button type="button" class="btn btn-picker" id="pick_files">选择图片文件</button>
-                <button type="button" class="btn btn-picker" id="pick_folder">选择文件夹</button>
+              <div class="field-head">
+                <span>监控图像</span>
+                <button type="button" class="inline-link-btn" id="clear_images" hidden>清空</button>
+              </div>
+              <div class="drop-zone" id="img_dropzone">
+                <div class="picker-row">
+                  <button type="button" class="btn btn-picker" id="pick_files">选择图片文件</button>
+                  <button type="button" class="btn btn-picker" id="pick_folder">选择文件夹</button>
+                </div>
+                <div class="drop-caption">或将图片拖拽至此处</div>
               </div>
               <input id="files_input" type="file" multiple accept=".jpg,.jpeg,.png,.webp,.bmp" hidden>
               <input id="folder" type="file" webkitdirectory multiple hidden>
-              <div class="field-hint" id="folder_info">支持单选/多选图片或文件夹</div>
+              <div class="field-hint" id="folder_info">支持单选/多选 jpg、png、webp、bmp 或整目录</div>
             </div>
 
             <div class="field">
@@ -48,15 +66,19 @@
                 <span>值班表 CSV</span>
                 <a id="sample" download="值班表.csv">下载模板</a>
               </div>
-              <input id="sheet" type="file" accept=".csv">
-              <div class="field-hint" id="roster_info">上传后自动识别日期与缺岗</div>
+              <div class="drop-zone" id="csv_dropzone">
+                <button type="button" class="btn btn-picker btn-picker-full" id="pick_csv">选择值班表 CSV</button>
+                <div class="drop-caption" id="csv_drop_caption">或将 .csv 文件拖拽至此处</div>
+              </div>
+              <input id="sheet" type="file" accept=".csv" hidden>
+              <div class="field-hint" id="roster_info">上传后自动识别日期与缺岗角色</div>
             </div>
 
             <div class="field">
               <div class="field-head"><span>值班日期</span></div>
               <select id="day_select" style="display:none;margin-bottom:4px"></select>
               <input type="date" id="day">
-              <div class="field-hint">自动匹配值班表日期</div>
+              <div class="field-hint">自动匹配值班表内生效日期</div>
             </div>
           </div>
         </div>
@@ -77,11 +99,9 @@
 
         <div class="section-block">
           <div class="action-row">
-            <button type="button" class="btn btn-primary" id="run">开始在线分析</button>
-            <button type="button" class="btn" id="demo">试跑模拟样例</button>
+            <button type="button" class="btn btn-primary" id="run">开始分析</button>
             <button type="button" class="btn btn-stop" id="stop" style="display:none">停止扫描</button>
             <button type="button" class="btn btn-sm" id="collapse_config" style="display:none">收起配置</button>
-            <label class="opt-check"><input id="force_refresh" type="checkbox">忽略缓存重新识别</label>
           </div>
         </div>
       </div>
@@ -89,7 +109,10 @@
 
     <section class="status-bar" id="status_bar" style="display:none">
       <div class="status-top">
-        <div class="status-text" id="status_text"></div>
+        <div class="status-summary-wrap">
+          <div class="status-text" id="status_text"></div>
+          <div class="kpi-chips" id="kpi_chips"></div>
+        </div>
         <div class="export-group" id="export_group" style="display:none">
           <button type="button" class="btn btn-sm" id="save">导出 JSON</button>
           <button type="button" class="btn btn-sm" id="table">导出 CSV</button>
@@ -98,26 +121,15 @@
       <div class="progress-track" id="progress_track" style="display:none">
         <div class="progress-fill" id="progress_fill"></div>
       </div>
-      <details class="bus-strip" id="bus_strip" style="display:none">
-        <summary id="bus_summary"></summary>
-        <ul class="bus-log-list" id="bus_log_list"></ul>
-      </details>
-      <div class="view-switch" id="view_switch" style="display:none">
-        <button type="button" class="view-tab active" data-view="events" id="tab_events">监控事件与复核（0）</button>
-        <button type="button" class="view-tab" data-view="overview" id="tab_overview">派单总览 · 人员 Todo（0 单）</button>
-      </div>
-      <div class="filter-row" id="filter_row" style="display:none">
-        <div class="filter-group" id="filter_tabs">
-          <button type="button" class="filter-btn active" data-filter="all">全部（0）</button>
-          <button type="button" class="filter-btn" data-filter="pending_arb">存疑待仲裁（0）</button>
-          <button type="button" class="filter-btn" data-filter="hit">有隐患（0）</button>
-          <button type="button" class="filter-btn" data-filter="fallback">应急/满载（0）</button>
-          <button type="button" class="filter-btn" data-filter="clean">正常（0）</button>
+      <div class="status-nav-row" id="status_nav_row" style="display:none">
+        <div class="view-switch" id="view_switch">
+          <button type="button" class="view-tab active" data-view="events" id="tab_events">监控事件与复核（0）</button>
+          <button type="button" class="view-tab" data-view="overview" id="tab_overview">派单总览 · 人员 Todo（0 单）</button>
         </div>
-        <select id="sort_mode" class="sort-select" aria-label="排序方式">
-          <option value="priority">按优先级排序</option>
-          <option value="order">按扫描顺序</option>
-        </select>
+        <details class="bus-strip" id="bus_strip" style="display:none">
+          <summary id="bus_summary"></summary>
+          <ul class="bus-log-list" id="bus_log_list"></ul>
+        </details>
       </div>
     </section>
 
@@ -125,7 +137,23 @@
       <aside class="queue-panel" aria-label="监控事件清单">
         <div class="queue-head">
           <span id="queue_title">事件清单</span>
-          <span class="queue-kbd">↑ / ↓ 切换</span>
+          <select id="sort_mode" class="sort-select" aria-label="排序方式">
+            <option value="priority">按优先级</option>
+            <option value="order">按扫描顺序</option>
+          </select>
+        </div>
+        <div class="queue-controls">
+          <div class="queue-search-wrap">
+            <input type="text" id="queue_search" class="queue-search" placeholder="搜索文件名、风险码或人员…" aria-label="搜索监控事件">
+            <button type="button" class="search-clear" id="queue_search_clear" title="清空搜索" hidden>×</button>
+          </div>
+          <div class="filter-group" id="filter_tabs">
+            <button type="button" class="filter-btn active" data-filter="all">全部（0）</button>
+            <button type="button" class="filter-btn" data-filter="pending_arb">待仲裁（0）</button>
+            <button type="button" class="filter-btn" data-filter="hit">有隐患（0）</button>
+            <button type="button" class="filter-btn" data-filter="fallback">应急/排队（0）</button>
+            <button type="button" class="filter-btn" data-filter="clean">正常（0）</button>
+          </div>
         </div>
         <div class="queue-list" id="results"></div>
       </aside>
@@ -133,10 +161,23 @@
     </section>
 
     <section class="overview-panel" id="overview_panel" style="display:none" aria-label="派单总览与人员 Todo">
-      <div class="overview-tabs" id="overview_tabs">
-        <button type="button" class="filter-btn active" data-otab="busy">有单执行中（0 人）</button>
-        <button type="button" class="filter-btn" data-otab="idle">在班空闲（0 人）</button>
-        <button type="button" class="filter-btn" data-otab="off_duty">休班与部门通知（0 人）</button>
+      <div id="overview_dept_banner"></div>
+      <div class="overview-toolbar">
+        <div class="ov-tab-rail" id="overview_tabs" role="tablist" aria-label="按人员状态切换">
+          <button type="button" class="ov-tab-btn active" data-otab="busy" role="tab">
+            <span>执行中人员</span>
+            <span class="ov-tab-count mono" id="ov_num_busy">0</span>
+          </button>
+          <button type="button" class="ov-tab-btn" data-otab="idle" role="tab">
+            <span>在班空闲</span>
+            <span class="ov-tab-count mono" id="ov_num_idle">0</span>
+          </button>
+          <button type="button" class="ov-tab-btn" data-otab="off_duty" role="tab">
+            <span>今日休班</span>
+            <span class="ov-tab-count mono" id="ov_num_off">0</span>
+          </button>
+        </div>
+        <span class="ov-toolbar-meta" id="ov_toolbar_meta">点击左侧分组切换查看</span>
       </div>
       <div id="overview_body"></div>
     </section>
@@ -145,8 +186,15 @@
   <div class="modal" id="zoom_modal" role="dialog" aria-modal="true" aria-labelledby="zoom_title">
     <div class="modal-box zoom-modal-box">
       <div class="modal-head">
-        <h3 class="mono" id="zoom_title">全屏大图对照</h3>
+        <div class="zoom-head-left">
+          <h3 class="mono" id="zoom_title">全屏大图对照</h3>
+          <span class="detail-pos mono" id="zoom_pos"></span>
+        </div>
         <div class="modal-head-actions">
+          <button type="button" class="btn btn-sm" id="zoom_prev">上一张</button>
+          <button type="button" class="btn btn-sm" id="zoom_next">下一张</button>
+          <button type="button" class="btn btn-sm" id="zoom_scale">1× 放大</button>
+          <button type="button" class="btn btn-sm" id="zoom_boxes">隐藏框</button>
           <button type="button" class="btn btn-sm" id="zoom_boost">提亮暗部</button>
           <button type="button" class="btn btn-sm" id="close_zoom">关闭</button>
         </div>
@@ -155,10 +203,10 @@
     </div>
   </div>
 
-  <div class="modal" id="history_modal" role="dialog" aria-modal="true">
+  <div class="modal" id="history_modal" role="dialog" aria-modal="true" aria-labelledby="history_title">
     <div class="modal-box">
       <div class="modal-head">
-        <h3>历史工单记录</h3>
+        <h3 id="history_title">历史工单记录</h3>
         <div class="modal-head-actions">
           <a class="btn btn-sm" href="/orders" target="_blank" style="text-decoration:none">查看原始 JSON</a>
           <button type="button" class="btn btn-sm" id="close_history">关闭</button>
@@ -167,6 +215,8 @@
       <div class="modal-body" id="history_body">正在加载…</div>
     </div>
   </div>
+
+  <div class="toast-stack" id="toast_stack" aria-live="polite"></div>
 
   <script src="main.js"></script>
 </body>

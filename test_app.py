@@ -52,7 +52,7 @@ class TestMineDispatch(unittest.TestCase):
 
     def _scan(self, mode="demo", codes=("R01", "R08"), filename="R01_R08.png",
               csv_bytes=None, day="2026-12-20", color=(120, 120, 120),
-              enhance="1", use_cache="1"):
+              enhance="1", use_cache="1", yolo_mode="vlm_only"):
         csv_data = csv_bytes if csv_bytes is not None else self.sample_csv.encode("gbk")
         with patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
             return self.client.post(
@@ -60,6 +60,7 @@ class TestMineDispatch(unittest.TestCase):
                 headers={"X-Mine": "1"},
                 data={
                     "mode": mode,
+                    "yolo_mode": yolo_mode,
                     "code": list(codes),
                     "day": day,
                     "enhance": enhance,
@@ -705,6 +706,575 @@ class TestMineDispatch(unittest.TestCase):
         depts = {d["department"] for d in r_q["dept_notifications"]}
         self.assertIn("生产部", depts)
         self.assertIn("安全监察部", depts)
+
+    def test_18_detector_status_and_yolo_only_scan(self):
+        import detector
+
+        st = detector.detector_status()
+        self.assertTrue(st["ready"], f"Detector not ready: {st}")
+        self.assertLess(st["model_mb"], 50.0)
+        cfg = self.client.get("/config").json
+        self.assertTrue(cfg["yolo_ready"])
+
+        with patch.dict(os.environ, {"MINE_API_KEY": "", "MINE_VISION_API_KEY": "", "MINE_ROUTER_API_KEY": ""}, clear=False):
+            resp = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "yolo_only",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "offline.png"),
+                },
+            )
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+        body = resp.json
+        self.assertEqual(body["yolo_mode"], "yolo_only")
+        self.assertTrue(body["yolo"]["enabled"])
+        self.assertIsNotNone(body["agent1"])
+
+    def test_19_hybrid_fastpath_and_grey_escalation(self):
+        # 1) Confident YOLO hazard -> fast-path (0 VLM calls, pixel-accurate YOLO boxes preserved)
+        fake_yolo_fast = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 12.3,
+            "detections": [
+                {
+                    "cls": 2,
+                    "name": "gp_abnormal",
+                    "conf": 0.88,
+                    "xyxy": [100.0, 50.0, 300.0, 150.0],
+                    "bbox_1000": [111, 222, 333, 444],
+                }
+            ],
+            "grey_detections": [],
+            "counts": {"gp_abnormal": 1},
+            "inferred_scene": "guard_plate",
+            "confident_scene": True,
+            "proposed_risks": [
+                {
+                    "code": "R03",
+                    "evidence": "YOLO 检出护帮板一般异常 1 处（最高置信度 0.88）",
+                    "confidence": "high",
+                    "max_conf": 0.88,
+                    "bboxes": [[111, 222, 333, 444]],
+                    "bbox_source": "yolo",
+                }
+            ],
+        }
+        with patch("app.detect_image_bytes", return_value=fake_yolo_fast), patch(
+            "app.ask", side_effect=AssertionError("Fast-path must not call VLM")
+        ), patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            resp = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "gp_test.png"),
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json
+        self.assertTrue(body["agent1_stats"]["vlm_skipped"])
+        self.assertEqual(body["agent1"]["risks"][0]["code"], "R03")
+        self.assertEqual(body["agent1"]["risks"][0]["bboxes"], [[111, 222, 333, 444]])
+
+        # 2) Grey-zone YOLO candidate on confident scene -> escalates to Step 1B VLM (1 call, Step 1A skipped)
+        fake_yolo_grey = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 11.0,
+            "detections": [
+                {
+                    "cls": 1,
+                    "name": "gp_normal",
+                    "conf": 0.80,
+                    "xyxy": [10.0, 10.0, 100.0, 100.0],
+                    "bbox_1000": [50, 50, 300, 300],
+                }
+            ],
+            "grey_detections": [
+                {
+                    "cls": 2,
+                    "name": "gp_abnormal",
+                    "conf": 0.32,
+                    "xyxy": [100.0, 50.0, 300.0, 150.0],
+                    "bbox_1000": [111, 222, 333, 444],
+                }
+            ],
+            "counts": {"gp_normal": 1},
+            "inferred_scene": "guard_plate",
+            "confident_scene": True,
+            "proposed_risks": [],
+        }
+        vlm_reply = json.dumps(
+            {
+                "visual_observations": "护帮板明显下垂歪斜",
+                "risks": [
+                    {
+                        "code": "R03",
+                        "evidence": "顶部护帮板歪斜",
+                        "confidence": "high",
+                        "bboxes": [[110, 220, 330, 440]],
+                    }
+                ],
+                "uncertain": False,
+                "summary": "护帮板异常",
+            },
+            ensure_ascii=False,
+        )
+        with patch("app.detect_image_bytes", return_value=fake_yolo_grey), patch(
+            "app.ask", return_value=vlm_reply
+        ) as mock_ask, patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            resp2 = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "gp_grey.png"),
+                },
+            )
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(mock_ask.call_count, 1)
+        self.assertEqual(mock_ask.call_args.kwargs.get("agent_role"), "vision")
+        self.assertTrue(resp2.json["agent1_stats"]["router_skipped"])
+        self.assertEqual(resp2.json["agent1"]["risks"][0]["code"], "R03")
+
+        # 3) Zero-detection YOLO escalating to VLM with medium confidence -> uncertain=True
+        fake_yolo_zero = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 9.5,
+            "detections": [],
+            "grey_detections": [],
+            "counts": {},
+            "inferred_scene": "other",
+            "confident_scene": False,
+            "proposed_risks": [],
+        }
+        route_reply = json.dumps(
+            {
+                "primary_scene": "large_coal",
+                "visible_elements": {"conveyor_belt": True, "guard_plates": False, "miners": 0},
+                "brief": "输送通道",
+            },
+            ensure_ascii=False,
+        )
+        med_vlm_reply = json.dumps(
+            {
+                "visual_observations": "疑似远处煤块",
+                "risks": [{"code": "R01", "evidence": "远处疑似大块煤", "confidence": "medium", "bboxes": [[200, 300, 400, 500]]}],
+                "uncertain": False,
+                "summary": "疑似 R01",
+            },
+            ensure_ascii=False,
+        )
+        with patch("app.detect_image_bytes", return_value=fake_yolo_zero), patch(
+            "app.ask", side_effect=[route_reply, med_vlm_reply]
+        ) as mock_ask2, patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            resp3 = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "zero_det.png"),
+                },
+            )
+        self.assertEqual(resp3.status_code, 200)
+        self.assertEqual(mock_ask2.call_count, 2)
+        self.assertTrue(resp3.json["agent1"]["uncertain"])
+
+    def test_20_hybrid_high_precision_yolo_safety_net(self):
+        yolo_out = {
+            "enabled": True,
+            "version": "test-v1",
+            "latency_ms": 10.0,
+            "counts": {"miner_tumble": 1},
+            "inferred_scene": "miner_behavior",
+            "confident_scene": True,
+            "proposed_risks": [
+                {
+                    "code": "R08",
+                    "evidence": "YOLO 检出矿工摔倒 1 处（最高置信度 0.72）",
+                    "confidence": "high",
+                    "max_conf": 0.72,
+                    "bboxes": [[55, 496, 297, 998]],
+                    "bbox_source": "yolo",
+                }
+            ],
+            "grey_detections": [],
+        }
+        vlm_vision = {"risks": [], "uncertain": False, "arbitration_notes": []}
+        fused = app.fuse_yolo_and_vlm(vlm_vision, yolo_out, ["R06", "R07", "R08"])
+        self.assertEqual([r["code"] for r in fused["risks"]], ["R08"])
+        self.assertEqual(fused["risks"][0]["bboxes"], [[55, 496, 297, 998]])
+        self.assertTrue(any("R08" in n for n in fused["arbitration_notes"]))
+
+    def test_21_v42_compliance_and_bugfixes(self):
+        from urllib.error import HTTPError
+
+        # 1) arbitrate_vision preserves pre-existing arbitration_notes
+        v_in = {
+            "risks": [{"code": "R03", "evidence": "护帮板歪斜", "bboxes": [[10, 20, 100, 120]]}],
+            "uncertain": False,
+            "arbitration_notes": ["YOLO 高置信检出 R03，已兜底保留"],
+        }
+        v_out = app.arbitrate_vision(v_in, ["R03"])
+        self.assertIn("YOLO 高置信检出 R03，已兜底保留", v_out["arbitration_notes"])
+
+        # 2) infer() stops immediately on HTTPError 401 and retries 503 with backoff & clean prompt
+        with patch.object(app, "ask", side_effect=HTTPError("http://x", 401, "Unauthorized", None, None)) as m401:
+            res, logs = app.infer("BASE_PROMPT", lambda x: True, agent_role="dispatch")
+            self.assertIsNone(res)
+            self.assertEqual(m401.call_count, 1)
+            self.assertEqual(logs, ["HTTPError 401"])
+
+        prompts_seen = []
+
+        def fake_503_then_ok(p, image=None, agent_role="vision"):
+            prompts_seen.append(p)
+            if len(prompts_seen) == 1:
+                raise HTTPError("http://x", 503, "Service Unavailable", None, None)
+            return json.dumps({"ok": True})
+
+        with patch.object(app, "ask", side_effect=fake_503_then_ok), patch("app.time.sleep") as mock_sleep:
+            res2, logs2 = app.infer("CLEAN_PROMPT", lambda x: x.get("ok") is True, agent_role="dispatch")
+            self.assertEqual(res2, {"ok": True})
+            self.assertEqual(len(logs2), 2)
+            mock_sleep.assert_called_once()
+            self.assertEqual(prompts_seen[0], "CLEAN_PROMPT")
+            self.assertEqual(prompts_seen[1], "CLEAN_PROMPT")
+
+        # 3) Live /batch/arbitrate calls Agent 2 once per incident EVEN when role has only 1 candidate (EMP007)
+        people = app.roster_for_day(self.sample_csv.encode("utf-8"), date(2026, 12, 20))
+        a2_reply = json.dumps(
+            {
+                "code": "R03",
+                "assignments": [{"role": "支护维护", "id": "EMP007", "is_emergency_fallback": False}],
+                "notify_departments": [],
+                "reason": "支护维护 EMP007 今日在班且空闲，直接指派。",
+                "action_plan": "立即核查护帮板铰接处受力状态，必要时闭锁支架并警戒。",
+            },
+            ensure_ascii=False,
+        )
+        events = [
+            {"file": "gp1.jpg", "agent1": {"uncertain": False, "risks": [{"code": "R03", "evidence": "一般歪斜"}]}},
+        ]
+        with patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False), patch.object(
+            app, "ask", return_value=a2_reply
+        ) as mock_a2:
+            r_b1 = self.client.post(
+                "/batch/arbitrate",
+                headers={"X-Mine": "1"},
+                json={"batch_id": "BATCH01", "day": "2026-12-20", "demo": False, "events": events, "staff": people},
+            )
+            self.assertEqual(r_b1.status_code, 200)
+            self.assertEqual(mock_a2.call_count, 1)
+            inc = r_b1.json["incidents"][0]
+            self.assertIsNotNone(inc["agent2_raw"])
+            self.assertEqual(inc["action_plan"], "立即核查护帮板铰接处受力状态，必要时闭锁支架并警戒。")
+            self.assertEqual(r_b1.json["agent2_stats"]["valid_calls"], 1)
+            self.assertEqual(r_b1.json["agent2_stats"]["total_calls"], 1)
+            ticket1 = inc["role_assignments"][0]["ticket"]
+            self.assertTrue(ticket1)
+
+        # 4) persist_order=False in /arbitrate + re-running /batch/arbitrate with same batch_id -> ZERO duplicate orders
+        with patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            r_arb = self.client.post(
+                "/arbitrate",
+                headers={"X-Mine": "1"},
+                json={
+                    "file": "u1.jpg",
+                    "day": "2026-12-20",
+                    "demo": False,
+                    "persist_order": False,
+                    "action": "override",
+                    "risk_code": "R03",
+                    "note": "人工复核确认为 R03",
+                    "staff": people,
+                },
+            )
+            self.assertEqual(r_arb.status_code, 200)
+            self.assertIsNone(r_arb.json["dispatch_order"])
+            self.assertEqual(len(self.client.get("/orders").json), 1)
+
+        with patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False), patch.object(
+            app, "ask", return_value=a2_reply
+        ):
+            r_b2 = self.client.post(
+                "/batch/arbitrate",
+                headers={"X-Mine": "1"},
+                json={"batch_id": "BATCH01", "day": "2026-12-20", "demo": False, "events": events, "staff": people},
+            )
+            self.assertEqual(r_b2.status_code, 200)
+            ticket2 = r_b2.json["incidents"][0]["role_assignments"][0]["ticket"]
+            orders_after = self.client.get("/orders").json
+            self.assertEqual(len(orders_after), 1)
+            self.assertEqual(orders_after[0]["order"]["ticket"], ticket2)
+
+        # 5) PATCH /orders/<ticket> persists completion status
+        self.assertEqual(
+            self.client.patch(f"/orders/{ticket2}", json={"completed": True}).status_code,
+            403,
+        )
+        r_patch = self.client.patch(
+            f"/orders/{ticket2}",
+            headers={"X-Mine": "1"},
+            json={"completed": True},
+        )
+        self.assertEqual(r_patch.status_code, 200)
+        self.assertTrue(r_patch.json["completed"])
+        self.assertTrue(self.client.get("/orders").json[0]["order"]["completed"])
+
+        # 6) Placeholder / non-ASCII API key is sanitized to None (graceful offline degradation)
+        with patch.dict(
+            os.environ,
+            {
+                "MINE_API_KEY": "sk-请替换为你的阿里云百炼Key",
+                "MINE_VISION_API_KEY": "",
+                "MINE_ROUTER_API_KEY": "",
+                "MINE_DISPATCH_API_KEY": "",
+                "NVIDIA_NIM_API_KEY": "",
+            },
+            clear=False,
+        ):
+            self.assertIsNone(app.get_model_config("vision")["key"])
+            self.assertIsNone(app.get_model_config("dispatch")["key"])
+            self.assertFalse(self.client.get("/config").json["ready"])
+
+    def test_22_v43_lazy_preprocess_and_coal_visual_verify(self):
+        # 1) Confident non-coal YOLO fast-path (R03) skips encode_for_vlm completely
+        fake_gp = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 10.0,
+            "detections": [
+                {
+                    "cls": 2,
+                    "name": "gp_abnormal",
+                    "conf": 0.90,
+                    "xyxy": [10.0, 10.0, 120.0, 100.0],
+                    "bbox_1000": [50, 50, 400, 400],
+                }
+            ],
+            "grey_detections": [],
+            "counts": {"gp_abnormal": 1},
+            "inferred_scene": "guard_plate",
+            "confident_scene": True,
+            "proposed_risks": [
+                {
+                    "code": "R03",
+                    "evidence": "YOLO 检出护帮板一般异常 1 处（最高置信度 0.90）",
+                    "confidence": "high",
+                    "max_conf": 0.90,
+                    "bboxes": [[50, 50, 400, 400]],
+                    "bbox_source": "yolo",
+                }
+            ],
+        }
+        with patch("app.detect_image_bytes", return_value=fake_gp), patch(
+            "app.encode_for_vlm", side_effect=AssertionError("Fast-path must skip encode_for_vlm")
+        ), patch("app.ask", side_effect=AssertionError("Fast-path must not call VLM")), patch.dict(
+            os.environ, {"MINE_API_KEY": "test-key"}, clear=False
+        ):
+            r_fast = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "gp_fast.png"),
+                },
+            )
+        self.assertEqual(r_fast.status_code, 200)
+        self.assertTrue(r_fast.json["preprocess"]["lazy_skipped"])
+        self.assertFalse(r_fast.json["preprocess"]["enhanced"])
+        self.assertTrue(r_fast.json["agent1_stats"]["vlm_skipped"])
+
+        # 2) large_coal YOLO proposal routes to yolo_coal_visual_verify (1 VLM call, Step 1A skipped)
+        fake_coal = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 11.2,
+            "detections": [
+                {
+                    "cls": 0,
+                    "name": "large_coal",
+                    "conf": 0.58,
+                    "xyxy": [200.0, 120.0, 260.0, 180.0],
+                    "bbox_1000": [625, 500, 812, 750],
+                }
+            ],
+            "grey_detections": [],
+            "counts": {"large_coal": 1},
+            "inferred_scene": "large_coal",
+            "confident_scene": False,
+            "proposed_risks": [
+                {
+                    "code": "R01",
+                    "evidence": "YOLO 检出大块煤候选 1 处（最高置信度 0.58）",
+                    "confidence": "high",
+                    "max_conf": 0.58,
+                    "bboxes": [[625, 500, 812, 750]],
+                    "bbox_source": "yolo",
+                }
+            ],
+        }
+        vlm_clear = json.dumps(
+            {
+                "code": "CLEAR",
+                "count": 0,
+                "visual_observations": "红框内仅为碎煤与反光",
+                "reason": "未见明显大块煤",
+            },
+            ensure_ascii=False,
+        )
+        with patch("app.detect_image_bytes", return_value=fake_coal), patch(
+            "app.ask", return_value=vlm_clear
+        ) as mock_clear, patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            r_clear = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "coal_fp.png"),
+                },
+            )
+        self.assertEqual(r_clear.status_code, 200)
+        self.assertEqual(mock_clear.call_count, 1)
+        self.assertEqual(r_clear.json["agent1_stats"]["cascade_path"], "yolo_coal_visual_verify")
+        self.assertTrue(r_clear.json["agent1_stats"]["router_skipped"])
+        self.assertEqual(r_clear.json["agent1"]["risks"], [])
+        self.assertTrue(any("拦截误报" in n for n in r_clear.json["agent1"]["arbitration_notes"]))
+
+        # 3) VLM confirms R02 -> preserves YOLO pixel-accurate bboxes
+        vlm_r02 = json.dumps(
+            {
+                "code": "R02",
+                "count": 3,
+                "visual_observations": "多处明显大块煤突出",
+                "reason": "存在 3 处以上独立大块煤",
+            },
+            ensure_ascii=False,
+        )
+        with patch("app.detect_image_bytes", return_value=fake_coal), patch(
+            "app.ask", return_value=vlm_r02
+        ) as mock_r02, patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            r_ok = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "coal_tp.png"),
+                },
+            )
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertEqual(mock_r02.call_count, 1)
+        self.assertEqual(r_ok.json["agent1"]["risks"][0]["code"], "R02")
+        self.assertEqual(r_ok.json["agent1"]["risks"][0]["bboxes"], [[625, 500, 812, 750]])
+
+        # 4) High-risk R02 conflict guard: YOLO >= 3 large_coal dets + VLM CLEAR -> uncertain=True, held back from auto-dispatch
+        fake_coal_r02 = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 11.5,
+            "detections": [
+                {"cls": 0, "name": "large_coal", "conf": 0.62, "xyxy": [10.0, 20.0, 40.0, 60.0], "bbox_1000": [100, 200, 200, 350]},
+                {"cls": 0, "name": "large_coal", "conf": 0.58, "xyxy": [50.0, 20.0, 80.0, 60.0], "bbox_1000": [300, 200, 400, 350]},
+                {"cls": 0, "name": "large_coal", "conf": 0.51, "xyxy": [90.0, 20.0, 120.0, 60.0], "bbox_1000": [500, 200, 600, 350]},
+            ],
+            "grey_detections": [],
+            "counts": {"large_coal": 3},
+            "inferred_scene": "large_coal",
+            "confident_scene": False,
+            "proposed_risks": [
+                {
+                    "code": "R02",
+                    "evidence": "YOLO 检出大块煤候选 3 处（最高置信度 0.62）",
+                    "confidence": "high",
+                    "max_conf": 0.62,
+                    "bboxes": [[100, 200, 200, 350], [300, 200, 400, 350], [500, 200, 600, 350]],
+                    "bbox_source": "yolo",
+                }
+            ],
+        }
+        with patch("app.detect_image_bytes", return_value=fake_coal_r02), patch(
+            "app.ask", return_value=vlm_clear
+        ) as mock_conf, patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False):
+            r_conf = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "enhance": "1",
+                    "use_cache": "0",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "coal_conflict.png"),
+                },
+            )
+        self.assertEqual(r_conf.status_code, 200)
+        self.assertEqual(mock_conf.call_count, 1)
+        self.assertTrue(r_conf.json["agent1"]["uncertain"])
+        self.assertEqual(r_conf.json["agent1"]["risks"][0]["code"], "R02")
+        self.assertEqual(r_conf.json["agent1"]["risks"][0]["confidence"], "low")
+        self.assertEqual(len(r_conf.json["agent1"]["risks"][0]["bboxes"]), 3)
+        self.assertEqual(r_conf.json["agent2"], [])
+        self.assertTrue(any("冲突" in n for n in r_conf.json["agent1"]["arbitration_notes"]))
 
 
 if __name__ == "__main__":

@@ -10,21 +10,29 @@ let risksMeta = {}
 let rosterSummaryMap = {}
 let rosterStaffMap = {}
 let currentDay = ''
-let currentIsDemo = false
 let selectedFiles = []
+let selectedCsvFile = null
+let selectedYoloMode = 'hybrid'
+let serverConfig = { ready: false, yolo_ready: false, yolo_mode: 'hybrid' }
 let data = []
 let urls = []
 let cardRefs = []
 let selectedRef = null
 let userPinnedSelection = false
 let detailBoost = false
+let showBoxes = true
+let zoomScale2x = false
 let activeFilter = 'all'
+let searchQuery = ''
 let sortMode = 'priority'
 let activeView = 'events'
 let overviewTab = 'busy'
 let batchResult = null
+let mergedGroupMap = {}
 let completedTickets = new Set()
 let humanDecisions = {}
+let currentBatchId = ''
+let sampleTemplateUrl = ''
 let stopRequested = false
 let abortController = null
 let activeBatchPrefix = ''
@@ -46,10 +54,28 @@ const DEMO_ROWS = [
   'EMP012,孙涛,应急值班,矿井救援备勤组,调度指挥中心,是',
 ]
 
-const DEMO_STAFF = DEMO_ROWS.map(line => {
-  const [id, name, job, dept, parent, dutyRaw] = line.split(',')
-  return { id, name, job, dept, parent, duty: dutyRaw === '是' }
-})
+const MODE_LABELS = {
+  hybrid: '边端级联',
+  yolo_only: '本地离线',
+  vlm_only: '在线分析',
+}
+
+function showToast(message, tone = 'info', durationMs = 2800) {
+  const stack = $('toast_stack')
+  if (!stack) return
+  const el = make('div', message, `toast ${tone}`)
+  stack.append(el)
+  requestAnimationFrame(() => el.classList.add('show'))
+  const timer = setTimeout(() => {
+    el.classList.remove('show')
+    setTimeout(() => el.remove(), 180)
+  }, durationMs)
+  el.onclick = () => {
+    clearTimeout(timer)
+    el.classList.remove('show')
+    setTimeout(() => el.remove(), 150)
+  }
+}
 
 function selected() {
   return Array.from(document.querySelectorAll('#options input:checked'), el => el.value)
@@ -62,7 +88,6 @@ function sampleCsv(dayOverride) {
 }
 
 function getCurrentStaffList(day) {
-  if (currentIsDemo) return DEMO_STAFF
   const key = day || currentDay || $('day').value
   return rosterStaffMap[key] || []
 }
@@ -74,8 +99,8 @@ function setConfigCollapsed(collapsed) {
   $('collapse_config').style.display = (!collapsed && data.length > 0) ? 'inline-block' : 'none'
 }
 
-function updateConfigSummary(demo, fileCount, day, codeCount) {
-  const srcLabel = demo ? '模拟演示' : '在线分析'
+function updateConfigSummary(fileCount, day, codeCount) {
+  const srcLabel = MODE_LABELS[selectedYoloMode] || '在线分析'
   $('config_summary').textContent = `${srcLabel} · 共 ${fileCount} 张监控图 · 值班日期 ${day} · 已选 ${codeCount} 项风险`
 }
 
@@ -85,7 +110,6 @@ function setActiveView(view) {
     btn.classList.toggle('active', btn.dataset.view === activeView)
   })
   const showEvents = activeView === 'events'
-  $('filter_row').style.display = showEvents ? 'flex' : 'none'
   $('workspace').style.display = showEvents ? 'grid' : 'none'
   $('overview_panel').style.display = showEvents ? 'none' : 'block'
   if (!showEvents) renderOverviewPanel()
@@ -96,7 +120,7 @@ function renderRosterInfo(day) {
   const s = rosterSummaryMap[day]
   if (!s) {
     el.className = 'field-hint'
-    el.textContent = '上传后自动识别日期与缺岗'
+    el.textContent = '上传后自动识别日期与缺岗角色'
     return
   }
   let text = `在班 ${s.on_duty} 人 / 共 ${s.total} 人`
@@ -109,7 +133,24 @@ function renderRosterInfo(day) {
   el.textContent = text
 }
 
+function syncCsvZoneLabel(file) {
+  const btn = $('pick_csv')
+  const cap = $('csv_drop_caption')
+  if (file) {
+    btn.textContent = file.name
+    btn.classList.add('active')
+    cap.textContent = '点击按钮或拖拽可更换 CSV'
+    btn.closest('.field')?.classList.remove('is-missing')
+  } else {
+    btn.textContent = '选择值班表 CSV'
+    btn.classList.remove('active')
+    cap.textContent = '或将 .csv 文件拖拽至此处'
+  }
+}
+
 async function previewRoster(file) {
+  selectedCsvFile = file || null
+  syncCsvZoneLabel(selectedCsvFile)
   rosterSummaryMap = {}
   rosterStaffMap = {}
   $('day_select').style.display = 'none'
@@ -123,8 +164,10 @@ async function previewRoster(file) {
   try {
     const res = await fetch('/roster/preview', { method: 'POST', headers: { 'X-Mine': '1' }, body: fd })
     if (!res.ok) {
+      const msg = await res.text()
       $('roster_info').className = 'field-hint err'
-      $('roster_info').textContent = '值班表格式错误：' + await res.text()
+      $('roster_info').textContent = '值班表格式错误：' + msg
+      showToast('值班表格式错误：' + msg, 'err', 4000)
       return
     }
     const info = await res.json()
@@ -140,9 +183,12 @@ async function previewRoster(file) {
     }
     if (info.default_day) $('day').value = info.default_day
     renderRosterInfo($('day').value)
+    const sum = rosterSummaryMap[$('day').value]
+    if (sum) showToast(`已载入值班表：在班 ${sum.on_duty}/${sum.total} 人`, 'ok', 2200)
   } catch (e) {
     $('roster_info').className = 'field-hint err'
     $('roster_info').textContent = '读取失败：' + String(e)
+    showToast('读取值班表失败：' + String(e), 'err', 3500)
   }
 }
 
@@ -151,17 +197,63 @@ function updateRiskTitle() {
   $('risk_title').textContent = `监控风险项（已选 ${selected().length} / ${total}）`
 }
 
+function setShortcutsOpen(open) {
+  const pop = $('shortcuts_pop')
+  const btn = $('toggle_shortcuts')
+  if (!pop || !btn) return
+  pop.hidden = !open
+  btn.setAttribute('aria-expanded', String(open))
+}
+
+function bindDropZone(el, onFiles) {
+  if (!el) return
+  const stop = e => { e.preventDefault(); e.stopPropagation() }
+  let depth = 0
+  el.addEventListener('dragenter', e => { stop(e); depth++; el.classList.add('drag-over') })
+  el.addEventListener('dragover', e => { stop(e); el.classList.add('drag-over') })
+  el.addEventListener('dragleave', e => {
+    stop(e)
+    depth = Math.max(0, depth - 1)
+    if (depth === 0) el.classList.remove('drag-over')
+  })
+  el.addEventListener('drop', e => {
+    stop(e)
+    depth = 0
+    el.classList.remove('drag-over')
+    const files = e.dataTransfer && e.dataTransfer.files
+    if (files && files.length) onFiles(files)
+  })
+}
+
 async function init() {
   const c = await (await fetch('/config')).json()
+  serverConfig = c
   risksMeta = c.risks || {}
+
+  if (c.yolo_ready && c.ready) selectedYoloMode = c.yolo_mode || 'hybrid'
+  else if (c.yolo_ready && !c.ready) selectedYoloMode = 'yolo_only'
+  else if (c.ready) selectedYoloMode = 'vlm_only'
+  else selectedYoloMode = 'hybrid'
 
   const st = $('state_text')
   st.replaceChildren()
-  st.append(make('span', '', `dot ${c.ready ? 'ok' : 'warn'}`))
-  st.append(document.createTextNode(c.ready ? '在线分析就绪' : '离线模拟模式（未配置 API 密钥）'))
+  const okDot = c.ready || c.yolo_ready
+  st.append(make('span', '', `dot ${okDot ? 'ok' : 'warn'}`))
+  let stateLabel = '未配置服务（请检查 .env 或本地模型）'
+  if (c.ready && c.yolo_ready) stateLabel = '在线级联就绪（YOLO11s + 云端 VLM）'
+  else if (c.yolo_ready && !c.ready) stateLabel = '纯本地离线就绪（YOLO11s，免 API）'
+  else if (c.ready) stateLabel = '在线分析就绪（云端 VLM）'
+  st.append(document.createTextNode(stateLabel))
+
+  const isOfflineOnly = selectedYoloMode === 'yolo_only'
+  $('run').textContent = isOfflineOnly ? '开始离线分析' : '开始分析'
 
   $('day').value = c.day
-  const refreshTemplate = () => { $('sample').href = URL.createObjectURL(sampleCsv()) }
+  const refreshTemplate = () => {
+    if (sampleTemplateUrl) URL.revokeObjectURL(sampleTemplateUrl)
+    sampleTemplateUrl = URL.createObjectURL(sampleCsv())
+    $('sample').href = sampleTemplateUrl
+  }
   $('day').onchange = () => {
     refreshTemplate()
     renderRosterInfo($('day').value)
@@ -173,22 +265,33 @@ async function init() {
   }
   refreshTemplate()
 
-  $('sheet').onchange = () => previewRoster($('sheet').files[0])
+  $('pick_csv').onclick = () => $('sheet').click()
+  $('sheet').onchange = () => {
+    const file = $('sheet').files && $('sheet').files[0]
+    if (file) previewRoster(file)
+  }
+  bindDropZone($('csv_dropzone'), files => {
+    const csv = Array.from(files).find(f => /\.csv$/i.test(f.name))
+    if (!csv) return showToast('请拖入 .csv 格式的值班表文件', 'warn')
+    previewRoster(csv)
+  })
 
-  const handleImagePick = (fileList, isFolder) => {
+  const handleImagePick = (fileList, isFolder, fromDrop = false) => {
     const allFiles = Array.from(fileList || [])
     const imgRe = /\.(jpe?g|png|webp|bmp)$/i
     const imgs = allFiles.filter(f => imgRe.test(f.name))
     const nonImgs = allFiles.filter(f => !imgRe.test(f.name))
     selectedFiles = imgs
 
-    $('pick_files').classList.toggle('active', !isFolder && allFiles.length > 0)
-    $('pick_folder').classList.toggle('active', isFolder && allFiles.length > 0)
+    $('img_dropzone').closest('.field')?.classList.remove('is-missing')
+    $('clear_images').hidden = !imgs.length
+    $('pick_files').classList.toggle('active', !isFolder && imgs.length > 0)
+    $('pick_folder').classList.toggle('active', isFolder && imgs.length > 0)
 
     const infoEl = $('folder_info')
     if (!allFiles.length) {
       infoEl.className = 'field-hint'
-      infoEl.textContent = '支持单选/多选图片或文件夹'
+      infoEl.textContent = '支持单选/多选 jpg、png、webp、bmp 或整目录'
       $('pick_files').classList.remove('active')
       $('pick_folder').classList.remove('active')
       return
@@ -202,20 +305,30 @@ async function init() {
 
     if (!imgs.length && nonImgs.length) {
       infoEl.className = 'field-hint err'
-      infoEl.textContent = `所选内容共 ${nonImgs.length} 个文件，均非支持的图片格式（jpg/png/webp/bmp），请重新选择`
+      infoEl.textContent = `所选 ${nonImgs.length} 个文件均非支持的图片格式，请重新选择`
+      if (fromDrop) showToast('未检测到有效图片文件', 'warn')
     } else if (imgs.length && nonImgs.length) {
       infoEl.className = 'field-hint warn'
-      infoEl.textContent = `已选 ${imgs.length} 张图片；已自动忽略 ${nonImgs.length} 个非图片文件${extNote}，将正常扫描全部图片`
+      infoEl.textContent = `已选 ${imgs.length} 张图片；已自动忽略 ${nonImgs.length} 个非图片文件${extNote}`
+      if (fromDrop) showToast(`已导入 ${imgs.length} 张图片（忽略 ${nonImgs.length} 个非图片）`, 'warn')
     } else if (imgs.length === 1) {
       infoEl.className = 'field-hint'
       infoEl.textContent = `已选 1 张图片：${imgs[0].name}`
+      if (fromDrop) showToast(`已导入图片：${imgs[0].name}`, 'ok', 2000)
     } else {
       infoEl.className = 'field-hint'
       infoEl.textContent = `已选 ${imgs.length} 张图片（${isFolder ? '文件夹模式' : '多文件模式'}）`
+      if (fromDrop) showToast(`已导入 ${imgs.length} 张图片`, 'ok', 2000)
     }
   }
+
   $('pick_files').onclick = () => $('files_input').click()
   $('pick_folder').onclick = () => $('folder').click()
+  $('clear_images').onclick = () => {
+    $('files_input').value = ''
+    $('folder').value = ''
+    handleImagePick([], false)
+  }
   $('files_input').onchange = () => {
     $('folder').value = ''
     handleImagePick($('files_input').files, false)
@@ -224,6 +337,7 @@ async function init() {
     $('files_input').value = ''
     handleImagePick($('folder').files, true)
   }
+  bindDropZone($('img_dropzone'), files => handleImagePick(files, false, true))
 
   for (const [code, info] of Object.entries(risksMeta)) {
     const name = info.name || info[0]
@@ -258,10 +372,10 @@ async function init() {
     btn.onclick = () => setActiveView(btn.dataset.view)
   })
 
-  document.querySelectorAll('#overview_tabs .filter-btn').forEach(btn => {
+  document.querySelectorAll('#overview_tabs .ov-tab-btn').forEach(btn => {
     btn.onclick = () => {
       overviewTab = btn.dataset.otab
-      document.querySelectorAll('#overview_tabs .filter-btn').forEach(b => b.classList.toggle('active', b === btn))
+      document.querySelectorAll('#overview_tabs .ov-tab-btn').forEach(b => b.classList.toggle('active', b === btn))
       renderOverviewPanel()
     }
   })
@@ -280,6 +394,26 @@ async function init() {
     }
   })
 
+  $('queue_search').oninput = () => {
+    searchQuery = $('queue_search').value.trim().toLowerCase()
+    $('queue_search_clear').hidden = !searchQuery
+    applyFiltersAndSort()
+    const vis = getOrderedRefs(true)
+    if (vis.length && (!selectedRef || selectedRef.el.classList.contains('hidden'))) {
+      selectRef(vis[0], false)
+    } else if (!vis.length) {
+      renderDetailPane()
+    }
+  }
+  $('queue_search_clear').onclick = () => {
+    $('queue_search').value = ''
+    searchQuery = ''
+    $('queue_search_clear').hidden = true
+    applyFiltersAndSort()
+    renderDetailPane()
+    $('queue_search').focus()
+  }
+
   $('sort_mode').onchange = () => {
     sortMode = $('sort_mode').value
     applyFiltersAndSort()
@@ -291,29 +425,60 @@ async function init() {
     if (abortController) abortController.abort()
     $('stop').disabled = true
     $('stop_collapsed').disabled = true
+    showToast('正在停止扫描…', 'warn', 2000)
   }
 
-  $('run').onclick = () => start(false)
-  $('demo').onclick = () => start(true)
+  $('run').onclick = () => start()
   $('stop').onclick = triggerStop
   $('stop_collapsed').onclick = triggerStop
   $('expand_config').onclick = () => setConfigCollapsed(false)
   $('collapse_config').onclick = () => setConfigCollapsed(true)
 
+  $('toggle_shortcuts').onclick = e => {
+    e.stopPropagation()
+    setShortcutsOpen($('shortcuts_pop').hidden)
+  }
+  document.addEventListener('click', e => {
+    if (!$('shortcuts_pop').hidden && !e.target.closest('.shortcuts-wrap')) {
+      setShortcutsOpen(false)
+    }
+  })
+
   $('close_zoom').onclick = closeZoomModal
   $('zoom_modal').onclick = e => { if (e.target === $('zoom_modal')) closeZoomModal() }
   $('zoom_boost').onclick = toggleBoost
+  $('zoom_boxes').onclick = toggleBoxes
+  $('zoom_scale').onclick = toggleZoomScale
+  $('zoom_prev').onclick = () => navigateSelection(-1)
+  $('zoom_next').onclick = () => navigateSelection(1)
 
   document.addEventListener('keydown', e => {
+    const zoomOpen = $('zoom_modal').classList.contains('open')
+    const histOpen = $('history_modal').classList.contains('open')
+
     if (e.key === 'Escape') {
-      if ($('zoom_modal').classList.contains('open')) closeZoomModal()
-      else if ($('history_modal').classList.contains('open')) $('history_modal').classList.remove('open')
+      if (zoomOpen) closeZoomModal()
+      else if (histOpen) $('history_modal').classList.remove('open')
+      else if (!$('shortcuts_pop').hidden) setShortcutsOpen(false)
       return
     }
-    if (activeView !== 'events' || !data.length || $('workspace').style.display === 'none') return
-    if ($('history_modal').classList.contains('open')) return
     const tag = (document.activeElement && document.activeElement.tagName) || ''
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
+    if (histOpen) return
+
+    if (e.key === '1' && data.length) { setActiveView('events'); return }
+    if (e.key === '2' && data.length) { setActiveView('overview'); return }
+
+    if (activeView !== 'events' || !data.length || $('workspace').style.display === 'none') return
+
+    const low = e.key.toLowerCase()
+    if (low === 'b') { toggleBoost(); return }
+    if (low === 'h') { toggleBoxes(); return }
+    if (low === 'z') {
+      if (zoomOpen) closeZoomModal()
+      else if (selectedRef) openZoomModal(selectedRef)
+      return
+    }
     if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
       e.preventDefault()
       navigateSelection(-1)
@@ -336,6 +501,53 @@ function toggleBoost() {
   const dBtn = $('detail_boost_btn')
   if (dBtn) dBtn.classList.toggle('btn-active', detailBoost)
   $('zoom_boost').classList.toggle('btn-active', detailBoost)
+}
+
+function toggleBoxes() {
+  showBoxes = !showBoxes
+  const dBtn = $('detail_boxes_btn')
+  if (dBtn) {
+    dBtn.textContent = showBoxes ? '隐藏框' : '显示框'
+    dBtn.classList.toggle('btn-active', !showBoxes)
+  }
+  const zBtn = $('zoom_boxes')
+  zBtn.textContent = showBoxes ? '隐藏框' : '显示框'
+  zBtn.classList.toggle('btn-active', !showBoxes)
+
+  if (selectedRef) {
+    const r = selectedRef.record
+    const aiBoxes = showBoxes ? collectAiBoxes(r) : []
+    const hasAiHit = !!(r.agent1 && Array.isArray(r.agent1.risks) && r.agent1.risks.length) || !!(r.agent2 && r.agent2.length)
+    const emptyText = showBoxes ? (hasAiHit ? '无坐标框，请结合文字依据核验' : '未标记风险区域') : ''
+    const dc = $('detail_ai_canvas')
+    if (dc) drawAnnotatedCanvas(dc, selectedRef.thumbUrl, aiBoxes, emptyText)
+    const zc = $('zoom_ai_canvas')
+    if (zc) drawAnnotatedCanvas(zc, selectedRef.thumbUrl, aiBoxes, emptyText)
+  }
+}
+
+function toggleZoomScale() {
+  zoomScale2x = !zoomScale2x
+  document.querySelectorAll('.zoom-media-frame').forEach(el => {
+    el.classList.toggle('zoomed', zoomScale2x)
+  })
+  $('zoom_scale').textContent = zoomScale2x ? '适应窗口' : '1× 放大'
+  $('zoom_scale').classList.toggle('btn-active', zoomScale2x)
+}
+
+function getEngineBadge(r) {
+  if (r.human_arbitration) return { text: '人工', cls: 'human', detail: '已人工仲裁' }
+  const st = r.agent1_stats || {}
+  const y = r.yolo || {}
+  if (r.yolo_mode === 'yolo_only' || st.vlm_skipped) {
+    const ms = y.latency_ms ? ` · ${Math.round(y.latency_ms)}ms` : ''
+    return { text: 'YOLO', cls: 'yolo', detail: `本地 YOLO11s 快路径${ms}` }
+  }
+  if (st.cascade_path === 'yolo_grey_zone' || st.cascade_path === 'yolo_zero_detections') {
+    const why = st.cascade_path === 'yolo_grey_zone' ? '灰区' : '零检出'
+    return { text: '升云', cls: 'vlm', detail: `YOLO ${why} → 云端 VLM 复核` }
+  }
+  return { text: 'VLM', cls: 'vlm', detail: '云端视觉大模型' }
 }
 
 function classifyRecord(r) {
@@ -386,6 +598,25 @@ function getOrderedRefs(visibleOnly = true) {
   return visibleOnly ? ordered.filter(ref => !ref.el.classList.contains('hidden')) : ordered
 }
 
+function matchesSearch(ref, q) {
+  if (!q) return true
+  const r = ref.record
+  const parts = [r.file || '']
+  for (const o of (r.agent2 || [])) {
+    if (o.risk) parts.push(o.risk.code || '', o.risk.name || '')
+    if (o.person) parts.push(o.person.name || '', o.person.id || '', o.person.job || '')
+    if (o.role) parts.push(o.role)
+  }
+  if (r.agent1 && Array.isArray(r.agent1.risks)) {
+    for (const x of r.agent1.risks) {
+      parts.push(x.code || '', x.name || '', x.evidence || '')
+    }
+  }
+  if (ref.flags.isPendingArb) parts.push('存疑 待仲裁')
+  if (ref.flags.isClean) parts.push('正常 无隐患')
+  return parts.join(' ').toLowerCase().includes(q)
+}
+
 function applyFiltersAndSort() {
   const counts = { all: 0, pending_arb: 0, hit: 0, fallback: 0, clean: 0 }
   const ordered = getOrderedRefs(false)
@@ -402,35 +633,56 @@ function applyFiltersAndSort() {
     if (f.isFallback) counts.fallback++
     if (f.isClean) counts.clean++
 
-    const visible =
+    const matchTab =
       activeFilter === 'all' ||
       (activeFilter === 'pending_arb' && f.isPendingArb) ||
       (activeFilter === 'hit' && f.isHit) ||
       (activeFilter === 'fallback' && f.isFallback) ||
       (activeFilter === 'clean' && f.isClean)
+    const visible = matchTab && matchesSearch(ref, searchQuery)
     ref.el.classList.toggle('hidden', !visible)
     if (visible) visibleCount++
     container.append(ref.el)
   }
 
   if (counts.all > 0 && visibleCount === 0) {
-    container.append(make('div', '当前筛选条件下没有记录', 'queue-empty'))
+    container.append(make('div', searchQuery ? '无匹配的监控记录' : '当前筛选条件下没有记录', 'queue-empty'))
   }
 
-  $('queue_title').textContent = `事件清单（${visibleCount} / ${counts.all} 张）`
+  $('queue_title').textContent = `事件清单（${visibleCount} / ${counts.all}）`
   $('tab_events').textContent = `监控事件与复核（${counts.all}）`
 
   const labels = {
     all: '全部',
-    pending_arb: '存疑待仲裁',
+    pending_arb: '待仲裁',
     hit: '有隐患',
-    fallback: '应急/满载',
+    fallback: '应急/排队',
     clean: '正常',
   }
   document.querySelectorAll('#filter_tabs .filter-btn').forEach(btn => {
     const k = btn.dataset.filter
     btn.textContent = `${labels[k]}（${counts[k]}）`
   })
+}
+
+function rebuildMergedGroupMap() {
+  mergedGroupMap = {}
+  const incs = (batchResult && batchResult.incidents) || []
+  let seq = 0
+  for (const inc of incs) {
+    const files = inc.source_files || []
+    if (files.length > 1) {
+      seq++
+      mergedGroupMap[inc.code] = {
+        id: seq,
+        count: files.length,
+        name: `合并组 #${seq}`,
+        fullLabel: `合并组 #${seq}（共 ${files.length} 张）`,
+        shortBadge: `组#${seq}`,
+        files: [...files],
+      }
+    }
+  }
 }
 
 function updateBusStrip() {
@@ -443,16 +695,72 @@ function updateBusStrip() {
     return
   }
   strip.style.display = 'block'
-  const nDedup = logs.filter(l => l.type === 'dedup').length
+  const nGroups = Object.keys(mergedGroupMap).length
   const nMerge = logs.filter(l => l.type === 'merge_upgrade').length
   const nPrio = logs.filter(l => l.type === 'priority_preempt').length
   const parts = []
-  if (nDedup) parts.push(`去重合并 ${nDedup} 项`)
-  if (nMerge) parts.push(`近类升级 ${nMerge} 项`)
-  if (nPrio) parts.push(`优先级抢占 ${nPrio} 项`)
-  $('bus_summary').textContent = `总线仲裁记录：${parts.join(' · ')}（点击展开明细）`
+  if (nGroups) parts.push(`合并组 ${nGroups} 组`)
+  if (nMerge) parts.push(`升级 ${nMerge}`)
+  if (nPrio) parts.push(`抢占 ${nPrio}`)
+  $('bus_summary').textContent = `总线记录：${parts.join(' · ')}（展开）`
   for (const l of logs) {
     list.append(make('li', l.message))
+  }
+}
+
+function renderKpiChips({ incCount, todoCount, doneCount, queuedCount, pendingArbCount, deptList, jsonRate, vlmSkipped }) {
+  const wrap = $('kpi_chips')
+  wrap.replaceChildren()
+
+  const addChip = (text, cls, onClick) => {
+    const chip = make(onClick ? 'button' : 'span', text, `kpi-chip ${cls}${onClick ? '' : ' static'}`)
+    if (onClick) {
+      chip.type = 'button'
+      chip.onclick = onClick
+    }
+    wrap.append(chip)
+  }
+
+  if (batchResult) {
+    addChip(`事件 ${incCount}`, 'info', () => {
+      setActiveView('events')
+      activeFilter = 'hit'
+      document.querySelectorAll('#filter_tabs .filter-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === 'hit'))
+      applyFiltersAndSort()
+      const vis = getOrderedRefs(true)
+      if (vis.length) selectRef(vis[0], true)
+    })
+    addChip(`派单 ${todoCount - doneCount}/${todoCount}`, 'ok', () => setActiveView('overview'))
+  }
+  if (queuedCount > 0) {
+    addChip(`排队 ${queuedCount}`, 'warn', () => {
+      overviewTab = 'busy'
+      document.querySelectorAll('#overview_tabs .ov-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.otab === 'busy'))
+      setActiveView('overview')
+    })
+  }
+  if (pendingArbCount > 0) {
+    addChip(`待仲裁 ${pendingArbCount}`, 'warn', () => {
+      setActiveView('events')
+      activeFilter = 'pending_arb'
+      document.querySelectorAll('#filter_tabs .filter-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === 'pending_arb'))
+      applyFiltersAndSort()
+      const vis = getOrderedRefs(true)
+      if (vis.length) selectRef(vis[0], true)
+    })
+  }
+  if (deptList.length) {
+    addChip(`通知部门：${deptList.join('、')}`, 'err', () => {
+      overviewTab = 'off_duty'
+      document.querySelectorAll('#overview_tabs .ov-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.otab === 'off_duty'))
+      setActiveView('overview')
+    })
+  }
+  if (vlmSkipped > 0) {
+    addChip(`本地快路径 ${vlmSkipped}/${data.length}`, 'ok')
+  }
+  if (jsonRate !== null) {
+    addChip(`JSON 解析 ${jsonRate.toFixed(1)}%`, '')
   }
 }
 
@@ -464,29 +772,27 @@ function updateStatusSummary(prefix, total, finishedLabel) {
   const doneCount = allAssignments.filter(a => a.ticket && completedTickets.has(a.ticket)).length
   const activeTodos = todoCount - doneCount
   const queuedCount = allAssignments.filter(a => a.is_queued && !(a.ticket && completedTickets.has(a.ticket))).length
-  const busyPeopleCount = batchResult ? (batchResult.staff_overview.busy_staff || []).length : 0
-  const deptSet = new Set(batchResult ? (batchResult.dept_notifications || []).map(d => d.department) : [])
+  const deptList = batchResult ? (batchResult.dept_notifications || []).map(d => d.department) : []
   const pendingArbCount = cardRefs.filter(ref => ref.flags.isPendingArb).length
   const incCount = batchResult ? batchResult.incidents.length : 0
 
   $('tab_overview').textContent = `派单总览 · 人员 Todo（${activeTodos} 单待办）`
+  $('status_text').textContent = `${prefix}${finishedLabel}：${data.length} / ${total} 张`
 
-  const deptPart = deptSet.size ? ` · 通知部门：${Array.from(deptSet).join('、')}` : ''
-  const queuePart = queuedCount > 0 ? ` · 排队 ${queuedCount} 单` : ''
-  const arbPart = pendingArbCount > 0 ? ` · 存疑待仲裁 ${pendingArbCount}` : ''
-  const donePart = doneCount > 0 ? ` · 已完成 ${doneCount}` : ''
-  const incPart = batchResult ? ` · 仲裁后事件 ${incCount} 项 · 派单 ${todoCount} 项（${busyPeopleCount} 人）` : ''
-
-  let validCalls = 0, totalCalls = 0
+  let validCalls = 0, totalCalls = 0, vlmSkipped = 0
   for (const r of data) {
     if (r.demo || r.vision_skipped || r.error) continue
+    const st = r.agent1_stats
+    if (st && st.vlm_skipped) {
+      vlmSkipped++
+      continue
+    }
     if (!r.cache_hit) {
-      const st = r.agent1_stats
       if (st && st.total_calls > 0) {
         validCalls += st.valid_calls
         totalCalls += st.total_calls
-      } else {
-        totalCalls += (r.attempts && r.attempts.length) || 0
+      } else if (r.attempts && r.attempts.length) {
+        totalCalls += r.attempts.length
         if (r.agent1) validCalls += 1
       }
     }
@@ -495,22 +801,18 @@ function updateStatusSummary(prefix, total, finishedLabel) {
     validCalls += batchResult.agent2_stats.valid_calls || 0
     totalCalls += batchResult.agent2_stats.total_calls || 0
   }
-  const jsonPart = totalCalls > 0 ? ` · JSON 解析率 ${((validCalls / totalCalls) * 100).toFixed(1)}%` : ''
+  const jsonRate = totalCalls > 0 ? (validCalls / totalCalls) * 100 : null
 
-  $('status_text').textContent =
-    `${prefix}${finishedLabel}：已扫 ${data.length} / ${total} 张${incPart}${queuePart}${donePart}${deptPart}${arbPart}${jsonPart}`
+  renderKpiChips({ incCount, todoCount, doneCount, queuedCount, pendingArbCount, deptList, jsonRate, vlmSkipped })
 }
 
 function getQueueBadgeAndSummary(r, flags) {
-  const arb = r.human_arbitration || null
   const primary = (r.agent2 && r.agent2[0]) || null
   const tentative = (r.agent1 && Array.isArray(r.agent1.risks) && r.agent1.risks[0]) || null
   const displayRisk = (primary && primary.risk) || tentative
   const shortRiskName = displayRisk
     ? String(displayRisk.name || (risksMeta[displayRisk.code] && risksMeta[displayRisk.code].name) || '').replace(/（.*?）|\(.*?\)/g, '').trim()
     : ''
-  const nFiles = (r.bus_incident && r.bus_incident.source_files) ? r.bus_incident.source_files.length : 1
-  const mergeSuffix = nFiles > 1 ? `（合${nFiles}）` : ''
 
   if (flags.isRejected) {
     return { tagText: '无隐患', tagCls: 'ok', title: '正常无隐患', meta: '人工判定没问题' }
@@ -528,8 +830,8 @@ function getQueueBadgeAndSummary(r, flags) {
     return {
       tagText: hasQ ? '高风险·排队' : '高风险',
       tagCls: 'high',
-      title: `${primary.risk.code} ${shortRiskName}${mergeSuffix}`,
-      meta: `${(r.agent2 || []).length} 个职责协同`,
+      title: `${primary.risk.code} ${shortRiskName}`,
+      meta: `${(r.agent2 || []).length} 职责协同`,
     }
   }
   if (flags.isHit && primary) {
@@ -538,8 +840,8 @@ function getQueueBadgeAndSummary(r, flags) {
     return {
       tagText: hasQ ? '排队' : (hasEm ? '应急' : '中风险'),
       tagCls: 'mid',
-      title: `${primary.risk.code} ${shortRiskName}${mergeSuffix}`,
-      meta: `${(r.agent2 || []).length} 个职责协同`,
+      title: `${primary.risk.code} ${shortRiskName}`,
+      meta: `${(r.agent2 || []).length} 职责协同`,
     }
   }
   if (r.error || !r.agent1) {
@@ -552,18 +854,27 @@ function updateQueueItem(ref) {
   const r = ref.record
   const flags = ref.flags
   const el = ref.el
-  el.classList.remove('is-busy-alert', 'is-high', 'is-pending-arb', 'is-emergency')
+  el.classList.remove('is-high', 'is-pending-arb', 'is-emergency')
   if (flags.isHigh) el.classList.add('is-high')
   else if (flags.isPendingArb) el.classList.add('is-pending-arb')
   else if (flags.isFallback) el.classList.add('is-emergency')
   el.classList.toggle('active', ref === selectedRef)
 
+  const grp = (r.bus_incident && mergedGroupMap[r.bus_incident.code]) || null
+  if (ref.thumbBadge) {
+    ref.thumbBadge.hidden = !grp
+    ref.thumbBadge.textContent = grp ? grp.shortBadge : ''
+    ref.thumbBadge.title = grp ? grp.fullLabel : ''
+  }
+
   const info = getQueueBadgeAndSummary(r, flags)
+  const eng = getEngineBadge(r)
   const top = make('div', '', 'queue-top')
   top.append(make('span', info.tagText, `level-tag ${info.tagCls}`), make('span', info.title, 'queue-title'))
-  const meta = make('div', `${info.meta} · ${r.file}`, 'queue-meta mono')
+  const metaRow = make('div', '', 'queue-meta-row')
+  metaRow.append(make('span', eng.text, `engine-pill ${eng.cls}`), make('span', `${info.meta} · ${r.file}`, 'queue-meta mono'))
 
-  ref.infoEl.replaceChildren(top, meta)
+  ref.infoEl.replaceChildren(top, metaRow)
 }
 
 function renderQueueItem(r, file, scanIndex) {
@@ -573,11 +884,15 @@ function renderQueueItem(r, file, scanIndex) {
   const item = make('div', '', 'queue-item')
   item.setAttribute('role', 'button')
   item.tabIndex = 0
+  const thumbWrap = make('div', '', 'queue-thumb-wrap')
   const thumb = Object.assign(make('img', '', 'queue-thumb'), { src: url, alt: r.file })
+  const thumbBadge = make('span', '', 'thumb-badge')
+  thumbBadge.hidden = true
+  thumbWrap.append(thumb, thumbBadge)
   const infoEl = make('div', '', 'queue-info')
-  item.append(thumb, infoEl)
+  item.append(thumbWrap, infoEl)
 
-  const ref = { el: item, infoEl, record: r, flags: classifyRecord(r), index: scanIndex, thumbUrl: url }
+  const ref = { el: item, infoEl, thumbBadge, record: r, flags: classifyRecord(r), index: scanIndex, thumbUrl: url }
   item.onclick = () => {
     userPinnedSelection = true
     selectRef(ref, false)
@@ -610,7 +925,7 @@ function getSelectionNavState() {
   return {
     prevRef: null,
     nextRef: visibleList[0] || null,
-    posText: `已移出当前筛选（剩余 ${visibleList.length} 张）`,
+    posText: `已移出当前筛选（余 ${visibleList.length} 张）`,
     removedFromFilter: true,
   }
 }
@@ -624,6 +939,9 @@ function selectRef(ref, scrollList = false) {
     ref.el.scrollIntoView({ block: 'nearest' })
   }
   renderDetailPane()
+  if ($('zoom_modal').classList.contains('open') && ref) {
+    populateZoomModal(ref)
+  }
 }
 
 function navigateSelection(delta) {
@@ -642,8 +960,7 @@ function navigateSelection(delta) {
 }
 
 function findNextPendingArb(excludeRef) {
-  const ordered = getOrderedRefs(false)
-  return ordered.find(ref => ref !== excludeRef && ref.flags.isPendingArb) || null
+  return getOrderedRefs(false).find(ref => ref !== excludeRef && ref.flags.isPendingArb) || null
 }
 
 function renderRiskSpecBox(boxEl, code) {
@@ -720,6 +1037,20 @@ function buildOutcomeNodes(r, container) {
     container.append(make('p', `依据：${inc.evidence}`, 'order-ev'))
   }
 
+  if (inc && (inc.action_plan || inc.agent2_reason)) {
+    const planBox = make('div', '', 'action-plan-box')
+    if (inc.action_plan) {
+      planBox.append(
+        make('div', '现场处置建议（Agent 2）', 'action-plan-title'),
+        make('div', inc.action_plan, 'action-plan-text'),
+      )
+    }
+    if (inc.agent2_reason) {
+      planBox.append(make('div', `Agent 2 调度依据：${inc.agent2_reason}`, 'agent2-reason'))
+    }
+    container.append(planBox)
+  }
+
   const roleList = make('div', '', 'role-dispatch-list')
   for (const a of orders) {
     const row = make('div', '', 'role-row')
@@ -728,6 +1059,7 @@ function buildOutcomeNodes(r, container) {
 
     if (a.person) {
       top.append(make('span', `${a.person.name}（${a.person.id} · ${a.person.job}）`))
+      top.append(make('span', a.duty_status ? '今日值班：是' : '今日值班：否', `level-tag ${a.duty_status ? 'ok' : 'high'}`))
     } else {
       top.append(make('span', '待人工处理', 'level-tag high'))
     }
@@ -758,7 +1090,6 @@ function collectAiBoxes(r) {
   const rawRisks = (r.agent1 && Array.isArray(r.agent1.risks) && r.agent1.risks.length)
     ? r.agent1.risks
     : []
-
   for (const item of rawRisks) {
     if (!item || !item.code) continue
     const meta = risksMeta[item.code] || {}
@@ -842,7 +1173,7 @@ function drawAnnotatedCanvas(canvas, imgUrl, boxEntries, emptyLabel = '') {
   img.src = imgUrl
 }
 
-async function runBatchBusArbitration(demo) {
+async function runBatchBusArbitration() {
   const events = data.map(r => ({
     file: r.file,
     agent1: r.agent1 || null,
@@ -853,8 +1184,9 @@ async function runBatchBusArbitration(demo) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Mine': '1' },
     body: JSON.stringify({
+      batch_id: currentBatchId,
       day: currentDay,
-      demo: !!demo,
+      demo: false,
       events,
       staff: getCurrentStaffList(currentDay),
     }),
@@ -863,8 +1195,9 @@ async function runBatchBusArbitration(demo) {
     throw new Error(await res.text())
   }
   batchResult = await res.json()
+  completedTickets.clear()
+  rebuildMergedGroupMap()
 
-  // Map merged incidents back to each file record
   const byFile = {}
   for (const inc of (batchResult.incidents || [])) {
     for (const fn of (inc.source_files || [])) {
@@ -876,7 +1209,6 @@ async function runBatchBusArbitration(demo) {
     const r = ref.record
     const hitIncs = byFile[r.file] || []
     if (hitIncs.length) {
-      // Pick highest-priority incident containing this file
       r.bus_incident = hitIncs[0]
       r.agent2 = hitIncs.flatMap(x => x.role_assignments || [])
     } else {
@@ -909,6 +1241,7 @@ async function submitUncertainDecision(ref, riskCode, note) {
       file: r.file,
       day: r.day || currentDay,
       demo: !!r.demo,
+      persist_order: false,
       action: 'override',
       ticket: '',
       risk_code: riskCode,
@@ -924,7 +1257,19 @@ async function submitUncertainDecision(ref, riskCode, note) {
     status_label: riskCode ? '人工判定有问题 · 已进入总线派单' : '人工判定没问题',
   }
   humanDecisions[r.file] = { action: 'override', risk_code: riskCode, note: note || '' }
-  await runBatchBusArbitration(currentIsDemo)
+  await runBatchBusArbitration()
+
+  const remaining = cardRefs.filter(x => x.flags.isPendingArb).length
+  const actionMsg = riskCode ? `已判定 ${riskCode} 并更新派单` : '已归档为无隐患'
+  showToast(remaining ? `${actionMsg}（剩余 ${remaining} 张待仲裁）` : `${actionMsg}（全部存疑已处理）`, 'ok', 2800)
+
+  if (activeFilter === 'pending_arb') {
+    const nextPending = findNextPendingArb(ref)
+    if (nextPending) {
+      userPinnedSelection = true
+      selectRef(nextPending, true)
+    }
+  }
 }
 
 function renderDetailPane() {
@@ -932,7 +1277,7 @@ function renderDetailPane() {
   pane.replaceChildren()
 
   if (!selectedRef) {
-    pane.append(make('div', '请在左侧事件清单中选择一条监控记录查看详情。', 'detail-empty'))
+    pane.append(make('div', searchQuery ? '无匹配的监控记录。' : '请在左侧事件清单中选择一条监控记录查看详情。', 'detail-empty'))
     return
   }
 
@@ -944,21 +1289,29 @@ function renderDetailPane() {
   const hasAiHit = !!(r.agent1 && Array.isArray(r.agent1.risks) && r.agent1.risks.length) || !!(r.agent2 && r.agent2.length)
   const showDual = hasAiHit || flags.canArbitrate
   const aiBoxes = collectAiBoxes(r)
+  const eng = getEngineBadge(r)
 
-  // 1. Header
   const nav = getSelectionNavState()
   const head = make('div', '', 'detail-head')
   const headLeft = make('div', '', 'detail-head-left')
   headLeft.append(
     make('span', r.file, 'detail-file'),
+    make('span', eng.text, `engine-pill ${eng.cls}`),
     make('span', nav.posText, 'detail-pos mono'),
-    make('span', `日期 ${r.day || currentDay}`, 'detail-pos'),
   )
 
   const headActions = make('div', '', 'detail-actions')
+  const boxesBtn = Object.assign(make('button', showBoxes ? '隐藏框' : '显示框', `btn btn-sm${!showBoxes ? ' btn-active' : ''}`), {
+    id: 'detail_boxes_btn',
+    type: 'button',
+    title: '快捷键 H',
+  })
+  boxesBtn.onclick = toggleBoxes
+
   const boostBtn = Object.assign(make('button', '提亮暗部', `btn btn-sm${detailBoost ? ' btn-active' : ''}`), {
     id: 'detail_boost_btn',
     type: 'button',
+    title: '快捷键 B',
   })
   boostBtn.onclick = toggleBoost
 
@@ -974,16 +1327,18 @@ function renderDetailPane() {
 
   const zoomBtn = make('button', '全屏大图', 'btn btn-sm')
   zoomBtn.type = 'button'
+  zoomBtn.title = '快捷键 Z'
   zoomBtn.onclick = () => openZoomModal(ref)
 
+  if (showDual) headActions.append(boxesBtn)
   headActions.append(boostBtn, prevBtn, nextBtn, zoomBtn)
   head.append(headLeft, headActions)
   pane.append(head)
 
-  // Merged evidence strip if bus combined multiple frames into one incident
   if (r.bus_incident && Array.isArray(r.bus_incident.source_files) && r.bus_incident.source_files.length > 1) {
+    const grp = mergedGroupMap[r.bus_incident.code]
     const strip = make('div', '', 'merged-file-strip')
-    strip.append(make('span', `总线已合并 ${r.bus_incident.source_files.length} 张关联图像为同一工单：`))
+    strip.append(make('span', grp ? `${grp.fullLabel}：` : `合并组（共 ${r.bus_incident.source_files.length} 张）：`))
     for (const fn of r.bus_incident.source_files) {
       const chip = make('button', fn, `merged-chip${fn === r.file ? ' active' : ''}`)
       chip.type = 'button'
@@ -999,22 +1354,21 @@ function renderDetailPane() {
     pane.append(strip)
   }
 
-  // 2. Side-by-Side Comparison
   const compare = make('div', '', `detail-compare${showDual ? '' : ' single'}`)
   if (showDual) {
     const aiFig = make('figure', '', 'compare-box')
     const aiHead = make('div', '', 'compare-head')
     aiHead.append(
       make('span', 'AI 标注图'),
-      make('span', aiBoxes.length ? `${aiBoxes.length} 处标记` : '无定位框', 'compare-sub'),
+      make('span', `${eng.detail} · ${aiBoxes.length ? `${aiBoxes.length} 处框` : '无框'}`, 'compare-sub'),
     )
     const aiFrame = make('div', '', 'compare-frame')
-    const aiCanvas = make('canvas', '', `compare-canvas${detailBoost ? ' boost' : ''}`)
+    const aiCanvas = Object.assign(make('canvas', '', `compare-canvas${detailBoost ? ' boost' : ''}`), { id: 'detail_ai_canvas' })
     drawAnnotatedCanvas(
       aiCanvas,
       ref.thumbUrl,
-      aiBoxes,
-      hasAiHit ? '无坐标框，请结合文字依据核验' : '未标记风险区域',
+      showBoxes ? aiBoxes : [],
+      showBoxes ? (hasAiHit ? '无坐标框，请结合文字依据核验' : '未标记风险区域') : '',
     )
     aiFrame.append(aiCanvas)
     aiFig.append(aiHead, aiFrame)
@@ -1024,7 +1378,10 @@ function renderDetailPane() {
 
   const origFig = make('figure', '', 'compare-box')
   const origHead = make('div', '', 'compare-head')
-  origHead.append(make('span', showDual ? '原始事件图' : '监控图像'))
+  origHead.append(
+    make('span', showDual ? '原始事件图' : '监控图像'),
+    make('span', `日期 ${r.day || currentDay} · 点击放大`, 'compare-sub'),
+  )
   const origFrame = make('div', '', 'compare-frame')
   const origImg = Object.assign(make('img', '', `compare-img${detailBoost ? ' boost' : ''}`), {
     src: ref.thumbUrl,
@@ -1036,7 +1393,6 @@ function renderDetailPane() {
   compare.append(origFig)
   pane.append(compare)
 
-  // 3. Outcome & Multi-Role Dispatch
   const secOut = make('div', '', 'detail-section')
   secOut.append(make('h4', '识别与派单结果', 'detail-section-title'))
   buildOutcomeNodes(r, secOut)
@@ -1046,7 +1402,6 @@ function renderDetailPane() {
   }
   pane.append(secOut)
 
-  // 4. Human Arbitration — Strictly Uncertain-Only
   if (flags.canArbitrate) {
     const secArb = make('div', '', 'detail-section')
     secArb.append(make('h4', '人工仲裁', 'detail-section-title'))
@@ -1062,7 +1417,8 @@ function renderDetailPane() {
     const rowActions = make('div', '', 'arb-actions')
     const nextPending = findNextPendingArb(ref)
     if (nextPending) {
-      const nextPendBtn = make('button', '下一张存疑', 'btn btn-sm')
+      const rem = cardRefs.filter(x => x !== ref && x.flags.isPendingArb).length
+      const nextPendBtn = make('button', `继续审下一张存疑（余 ${rem}）`, 'btn btn-sm')
       nextPendBtn.type = 'button'
       nextPendBtn.onclick = () => {
         userPinnedSelection = true
@@ -1130,42 +1486,63 @@ function renderDetailPane() {
     pane.append(secArb)
   }
 
-  // 5. Expandable Raw JSON Viewer
   const details = make('details', '', 'json-box')
   details.append(make('summary', '查看原始 JSON 数据'))
   const split = make('div', '', 'json-split')
 
   const p1 = make('div', '', 'json-pane')
   p1.append(
-    make('div', 'Agent 1 · 视觉识别输出', 'json-pane-head'),
+    make('div', 'Agent 1 · 视觉隐患分析员输出 JSON', 'json-pane-head'),
     make('pre', JSON.stringify(r.agent1, null, 2)),
   )
 
   const p2 = make('div', '', 'json-pane')
   const p2Head = make('div', '', 'json-pane-head')
-  p2Head.append(make('span', '总线仲裁与派单输出'))
+  p2Head.append(make('span', 'Agent 2 · 值班调度员输出 JSON'))
   const copyBtn = make('button', '复制完整 JSON', 'btn btn-sm')
   copyBtn.type = 'button'
   copyBtn.onclick = async () => {
     try {
       await navigator.clipboard.writeText(JSON.stringify(r, null, 2))
       copyBtn.textContent = '已复制'
+      showToast('已复制完整 JSON 到剪贴板', 'ok', 1800)
       setTimeout(() => { copyBtn.textContent = '复制完整 JSON' }, 1400)
     } catch {
       copyBtn.textContent = '复制失败'
+      showToast('剪贴板复制失败', 'err', 2200)
     }
   }
   p2Head.append(copyBtn)
-  p2.append(p2Head, make('pre', JSON.stringify({ bus_incident: r.bus_incident || null, orders: r.agent2 || [], human_arbitration: r.human_arbitration || null }, null, 2)))
+  const agent2Payload = {
+    agent2_raw_json: (r.bus_incident && r.bus_incident.agent2_raw) || null,
+    action_plan: (r.bus_incident && r.bus_incident.action_plan) || '',
+    validated_orders: (r.agent2 || []).map(o => ({
+      ticket: o.ticket,
+      code: o.code,
+      role: o.role,
+      person_id: o.person ? o.person.id : '',
+      person_name: o.person ? o.person.name : '',
+      duty_status: !!o.duty_status,
+      dispatch_type: o.dispatch_type,
+      is_emergency_fallback: !!o.is_emergency_fallback,
+      queue_pos: o.queue_pos,
+      notify_departments: o.notify_departments || [],
+    })),
+    human_arbitration: r.human_arbitration || null,
+  }
+  p2.append(p2Head, make('pre', JSON.stringify(agent2Payload, null, 2)))
   split.append(p1, p2)
   details.append(split)
   pane.append(details)
 }
 
 function renderOverviewPanel() {
+  const banner = $('overview_dept_banner')
   const body = $('overview_body')
+  banner.replaceChildren()
   body.replaceChildren()
   if (!batchResult) {
+    $('ov_toolbar_meta').textContent = '点击左侧分组切换查看'
     body.append(make('div', '完成扫描并执行总线仲裁后，这里将按人员展示待办 Todo 与在岗情况。', 'detail-empty'))
     return
   }
@@ -1176,16 +1553,35 @@ function renderOverviewPanel() {
   const off = ov.off_duty_staff || []
   const depts = batchResult.dept_notifications || []
 
-  const tabLabels = {
-    busy: `有单执行中（${busy.length} 人）`,
-    idle: `在班空闲（${idle.length} 人）`,
-    off_duty: `休班与部门通知（${off.length} 人）`,
+  const activeTodoTotal = busy.reduce(
+    (sum, s) => sum + s.todos.filter(t => !(t.ticket && completedTickets.has(t.ticket))).length,
+    0,
+  )
+  $('ov_num_busy').textContent = String(busy.length)
+  $('ov_num_idle').textContent = String(idle.length)
+  $('ov_num_off').textContent = String(off.length)
+  $('ov_toolbar_meta').textContent = `点击左侧分组切换 · 在班 ${busy.length + idle.length} 人 / 休班 ${off.length} 人 · 待办 ${activeTodoTotal} 单`
+
+  if (depts.length) {
+    const box = make('div', '', 'dept-banner')
+    box.append(make('div', `已触发上级部门升级通知（${depts.length} 个部门，因专责缺岗或满载）`, 'dept-banner-title'))
+    for (const d of depts) {
+      const row = make('div', '', 'dept-banner-item')
+      row.append(
+        make('strong', `${d.department}`),
+        document.createTextNode(`：${d.reasons.join('；')}（涉及 ${d.files.length} 张图像）`),
+      )
+      box.append(row)
+    }
+    banner.append(box)
+  } else {
+    banner.append(
+      make('div', '上级部门升级通知：未触发（仅在对应岗位全员休班缺岗或专责满载时，才会通知上级部门）', 'dept-banner-ok'),
+    )
   }
-  document.querySelectorAll('#overview_tabs .filter-btn').forEach(btn => {
-    btn.textContent = tabLabels[btn.dataset.otab]
-  })
 
   if (overviewTab === 'busy') {
+    body.append(make('div', `执行中人员（${busy.length} 人 · ${activeTodoTotal} 项待办）`, 'ov-section-head'))
     if (!busy.length) {
       body.append(make('div', '当前暂无已派单的执行人员。', 'queue-empty'))
       return
@@ -1215,54 +1611,64 @@ function renderOverviewPanel() {
         const item = make('div', '', `todo-item ${done ? 'is-done' : (isHigh ? 'is-high' : 'is-mid')}`)
 
         const top = make('div', '', 'todo-top')
-        const posText = done ? '已完成' : (activeRank === 1 ? '执行中 #1' : `排队中 #${activeRank}`)
-        const posCls = done ? 'ok' : (activeRank === 1 ? 'info' : 'mid')
+        const posLabel = make('span', '', `level-tag ${done ? 'ok' : (activeRank === 1 ? 'info' : 'mid')}`)
+        if (!done && activeRank === 1) posLabel.append(make('span', '', 'active-dot'))
+        posLabel.append(document.createTextNode(done ? '已完成' : (activeRank === 1 ? '执行中 #1' : `排队中 #${activeRank}`)))
         top.append(
-          make('span', posText, `level-tag ${posCls}`),
+          posLabel,
           make('span', isHigh ? '高风险' : '中风险', `level-tag ${isHigh ? 'high' : 'mid'}`),
           make('span', `${t.code} ${t.name}`, 'todo-title-text'),
         )
         item.append(top)
 
-        const fileDesc = (t.source_files || []).length > 1
-          ? `合并 ${t.source_files.length} 张图`
-          : ((t.source_files || [])[0] || '')
+        const grp = mergedGroupMap[t.code] || null
         const notifyTxt = (t.notify_departments && t.notify_departments.length)
           ? ` · 通知 ${t.notify_departments.join('、')}`
           : ''
-        item.append(make('div', `职责：${t.role} · ${t.dispatch_type} · ${fileDesc}${notifyTxt}`, 'todo-sub'))
+        if (grp) {
+          top.append(make('span', grp.fullLabel, 'level-tag info'))
+          item.append(make('div', `职责：${t.role} · ${t.dispatch_type}${notifyTxt}`, 'todo-sub'))
+          const gDetails = make('details', '', 'todo-group-files')
+          gDetails.append(make('summary', `组内图像（${grp.count} 张）`))
+          const gList = make('div', '', 'todo-group-list')
+          for (const fn of grp.files) {
+            gList.append(make('span', fn, 'todo-file-chip mono'))
+          }
+          gDetails.append(gList)
+          item.append(gDetails)
+        } else {
+          const singleFile = (t.source_files || [])[0] || ''
+          const filePart = singleFile ? ` · ${singleFile}` : ''
+          item.append(make('div', `职责：${t.role} · ${t.dispatch_type}${filePart}${notifyTxt}`, 'todo-sub'))
+        }
 
         const actions = make('div', '', 'todo-actions')
         if (t.ticket) {
           const doneBtn = make('button', done ? '撤销完成' : '标记完成', 'btn btn-sm')
           doneBtn.type = 'button'
           doneBtn.onclick = () => {
-            if (completedTickets.has(t.ticket)) completedTickets.delete(t.ticket)
-            else completedTickets.add(t.ticket)
+            const isNowDone = !completedTickets.has(t.ticket)
+            if (!isNowDone) {
+              completedTickets.delete(t.ticket)
+              showToast(`已撤销完成：${t.code} ${t.name}`, 'info', 2000)
+            } else {
+              completedTickets.add(t.ticket)
+              const nextActive = s.todos.find(x => x.ticket && !completedTickets.has(x.ticket))
+              if (nextActive) showToast(`已完成 ${t.code}，${nextActive.code} 已自动顺延为执行中 #1`, 'ok', 2800)
+              else showToast(`${s.name} 的全部待办已完成`, 'ok', 2400)
+            }
+            fetch('/orders/' + encodeURIComponent(t.ticket), {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json', 'X-Mine': '1' },
+              body: JSON.stringify({ completed: isNowDone }),
+            }).catch(() => {})
             renderOverviewPanel()
             if (selectedRef) renderDetailPane()
             updateStatusSummary(activeBatchPrefix, activeBatchTotal, activeBatchFinishedLabel)
           }
           actions.append(doneBtn)
         }
-        const firstFile = (t.source_files || [])[0]
-        if (firstFile) {
-          const viewBtn = make('button', '查看双图', 'btn btn-sm')
-          viewBtn.type = 'button'
-          viewBtn.onclick = () => {
-            const target = cardRefs.find(x => x.record.file === firstFile)
-            setActiveView('events')
-            if (target) {
-              activeFilter = 'all'
-              document.querySelectorAll('#filter_tabs .filter-btn').forEach(b => b.classList.toggle('active', b.dataset.filter === 'all'))
-              applyFiltersAndSort()
-              userPinnedSelection = true
-              selectRef(target, true)
-            }
-          }
-          actions.append(viewBtn)
-        }
-        item.append(actions)
+        if (actions.childNodes.length) item.append(actions)
         list.append(item)
       }
       card.append(list)
@@ -1273,6 +1679,7 @@ function renderOverviewPanel() {
   }
 
   if (overviewTab === 'idle') {
+    body.append(make('div', `在班空闲人员（${idle.length} 人 · 可随时响应派单）`, 'ov-section-head'))
     if (!idle.length) {
       body.append(make('div', '今日在班人员均已分配待办。', 'queue-empty'))
       return
@@ -1292,23 +1699,7 @@ function renderOverviewPanel() {
     return
   }
 
-  // off_duty + dept notifications
-  if (depts.length) {
-    body.append(make('h4', '已触发的上级部门通知', 'overview-subtitle'))
-    const dList = make('div', '', 'dept-notice-list')
-    for (const d of depts) {
-      const card = make('div', '', 'dept-notice-card')
-      card.append(
-        make('div', `通知部门：${d.department}`, 'dept-notice-title'),
-        make('div', `涉及事项：${d.reasons.join('；')}`, 'dept-notice-sub'),
-        make('div', `关联图像：${d.files.join('、')}`, 'dept-notice-sub mono'),
-      )
-      dList.append(card)
-    }
-    body.append(dList)
-  }
-
-  body.append(make('h4', '今日休班人员清单', 'overview-subtitle'))
+  body.append(make('div', `今日休班人员（${off.length} 人）`, 'ov-section-head'))
   if (!off.length) {
     body.append(make('div', '今日无休班人员。', 'queue-empty'))
     return
@@ -1327,15 +1718,25 @@ function renderOverviewPanel() {
   body.append(grid)
 }
 
-function openZoomModal(ref) {
+function populateZoomModal(ref) {
   const r = ref.record
   const flags = ref.flags
   const hasAiHit = !!(r.agent1 && Array.isArray(r.agent1.risks) && r.agent1.risks.length) || !!(r.agent2 && r.agent2.length)
   const showDual = hasAiHit || flags.canArbitrate
   const aiBoxes = collectAiBoxes(r)
+  const nav = getSelectionNavState()
 
   $('zoom_title').textContent = r.file
+  $('zoom_pos').textContent = nav.posText
+  $('zoom_prev').disabled = !nav.prevRef
+  $('zoom_next').disabled = !nav.nextRef
+  $('zoom_boxes').hidden = !showDual
+  $('zoom_boxes').textContent = showBoxes ? '隐藏框' : '显示框'
+  $('zoom_boxes').classList.toggle('btn-active', !showBoxes)
   $('zoom_boost').classList.toggle('btn-active', detailBoost)
+  $('zoom_scale').textContent = zoomScale2x ? '适应窗口' : '1× 放大'
+  $('zoom_scale').classList.toggle('btn-active', zoomScale2x)
+
   const body = $('zoom_body')
   body.replaceChildren()
   body.classList.toggle('single', !showDual)
@@ -1343,13 +1744,14 @@ function openZoomModal(ref) {
   if (showDual) {
     const aiFig = make('figure', '', 'zoom-fig')
     aiFig.append(make('div', `AI 标注图 · ${aiBoxes.length ? `已标记 ${aiBoxes.length} 处区域` : '无定位框'}`, 'zoom-fig-head'))
-    const aiFrame = make('div', '', 'zoom-media-frame')
-    const aiCanvas = make('canvas', '', `compare-canvas${detailBoost ? ' boost' : ''}`)
+    const aiFrame = make('div', '', `zoom-media-frame${zoomScale2x ? ' zoomed' : ''}`)
+    aiFrame.onclick = toggleZoomScale
+    const aiCanvas = Object.assign(make('canvas', '', `compare-canvas${detailBoost ? ' boost' : ''}`), { id: 'zoom_ai_canvas' })
     drawAnnotatedCanvas(
       aiCanvas,
       ref.thumbUrl,
-      aiBoxes,
-      hasAiHit ? '无坐标框，请结合文字依据核验' : '未标记风险区域',
+      showBoxes ? aiBoxes : [],
+      showBoxes ? (hasAiHit ? '无坐标框，请结合文字依据核验' : '未标记风险区域') : '',
     )
     aiFrame.append(aiCanvas)
     aiFig.append(aiFrame)
@@ -1357,8 +1759,9 @@ function openZoomModal(ref) {
   }
 
   const origFig = make('figure', '', 'zoom-fig')
-  origFig.append(make('div', showDual ? '原始事件图' : '监控图像', 'zoom-fig-head'))
-  const origFrame = make('div', '', 'zoom-media-frame')
+  origFig.append(make('div', showDual ? '原始事件图（点击切换 1×/2×）' : '监控图像（点击切换 1×/2×）', 'zoom-fig-head'))
+  const origFrame = make('div', '', `zoom-media-frame${zoomScale2x ? ' zoomed' : ''}`)
+  origFrame.onclick = toggleZoomScale
   const origImg = Object.assign(make('img', '', `compare-img${detailBoost ? ' boost' : ''}`), {
     src: ref.thumbUrl,
     alt: r.file,
@@ -1366,7 +1769,11 @@ function openZoomModal(ref) {
   origFrame.append(origImg)
   origFig.append(origFrame)
   body.append(origFig)
+}
 
+function openZoomModal(ref) {
+  zoomScale2x = false
+  populateZoomModal(ref)
   $('zoom_modal').classList.add('open')
 }
 
@@ -1374,98 +1781,55 @@ function closeZoomModal() {
   $('zoom_modal').classList.remove('open')
 }
 
-function makeDemoFrame(code, caption) {
-  return new Promise(resolve => {
-    const cv = document.createElement('canvas')
-    cv.width = 480
-    cv.height = 270
-    const ctx = cv.getContext('2d')
-    ctx.fillStyle = '#222226'
-    ctx.fillRect(0, 0, 480, 270)
-    ctx.strokeStyle = '#333339'
-    ctx.lineWidth = 1
-    for (let x = 48; x < 480; x += 48) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 270); ctx.stroke()
-    }
-    for (let y = 45; y < 270; y += 45) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(480, y); ctx.stroke()
-    }
-    ctx.fillStyle = '#f4f4f1'
-    ctx.font = 'bold 28px Consolas, monospace'
-    ctx.fillText(code, 30, 126)
-    ctx.fillStyle = '#a4a4ad'
-    ctx.font = '15px sans-serif'
-    ctx.fillText(caption, 30, 162)
-    cv.toBlob(blob => resolve(new File([blob], code + '.png', { type: 'image/png' })), 'image/png')
-  })
-}
-
-async function loadDemoImage(srcPath, targetName, fallbackCode, fallbackCaption) {
-  try {
-    const res = await fetch(srcPath)
-    if (res.ok) {
-      const blob = await res.blob()
-      return new File([blob], targetName, { type: blob.type || 'image/jpeg' })
-    }
-  } catch {}
-  return makeDemoFrame(fallbackCode, fallbackCaption)
-}
-
-async function start(demo) {
+async function start() {
   const codes = selected()
-  let day = $('day').value
-  let files = selectedFiles.slice()
-  const useCache = $('force_refresh').checked ? '0' : '1'
-  let sheet = demo ? sampleCsv(day || '2026-12-20') : $('sheet').files[0]
+  const day = $('day').value
+  const files = selectedFiles.slice()
+  const sheet = selectedCsvFile || $('sheet').files[0]
 
-  if (demo) {
-    day = day || '2026-12-20'
-    rosterSummaryMap = {
-      [day]: { total: 12, on_duty: 7, off_duty: 5, absent_roles: ['一线人员', '班组长'], notify_departments: ['生产部'] },
-    }
-    renderRosterInfo(day)
-    files = await Promise.all([
-      loadDemoImage('/samples/000000000002.jpg', 'CLEAR_000000000002.jpg', 'CLEAR', '正常样本'),
-      loadDemoImage('/samples/000000000001.jpg', 'R06_000000000001.jpg', 'R06', '中风险倚靠（先扫）'),
-      loadDemoImage('/samples/000000000003.jpg', 'R03_000000000003.jpg', 'R03', '护帮板异常 #1'),
-      loadDemoImage('/samples/000000000004.jpg', 'R03_000000000004.jpg', 'R03', '护帮板异常 #2（总线合并）'),
-      loadDemoImage('/samples/000000000006.jpg', 'R02_000000000006.jpg', 'R02', '大块煤高风险（多职责）'),
-      loadDemoImage('/samples/000000000007.jpg', 'R08_000000000007.jpg', 'R08', '矿工摔倒高风险（抢占）'),
-      loadDemoImage('/samples/000000000005.jpg', 'UNCERTAIN_000000000005.jpg', 'UNCERTAIN', '存疑待人工判定'),
-    ])
-  }
-
-  if (!codes.length || !files.length || !sheet || !day) {
-    return alert('请选择监控图像、值班表 CSV、日期及至少一个监控风险项')
+  document.querySelectorAll('.field.is-missing').forEach(el => el.classList.remove('is-missing'))
+  const missing = []
+  if (!files.length) { missing.push('监控图像'); $('img_dropzone').closest('.field')?.classList.add('is-missing') }
+  if (!sheet) { missing.push('值班表 CSV'); $('csv_dropzone').closest('.field')?.classList.add('is-missing') }
+  if (!day) { missing.push('值班日期'); $('day').closest('.field')?.classList.add('is-missing') }
+  if (!codes.length) missing.push('至少一个风险项')
+  if (missing.length) {
+    showToast(`请先补充：${missing.join('、')}`, 'warn', 3500)
+    return
   }
 
   currentDay = day
-  currentIsDemo = demo
+  currentBatchId = 'B' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
   stopRequested = false
   userPinnedSelection = false
   selectedRef = null
   batchResult = null
+  mergedGroupMap = {}
   completedTickets = new Set()
   humanDecisions = {}
-  activeBatchPrefix = demo ? '模拟演示' : '在线分析'
+  searchQuery = ''
+  $('queue_search').value = ''
+  $('queue_search_clear').hidden = true
+  activeBatchPrefix = MODE_LABELS[selectedYoloMode] || '在线分析'
   activeBatchTotal = files.length
   activeBatchFinishedLabel = '扫描中'
 
   document.body.classList.add('has-results')
-  updateConfigSummary(demo, files.length, day, codes.length)
+  updateConfigSummary(files.length, day, codes.length)
   setConfigCollapsed(true)
 
-  $('demo').disabled = $('run').disabled = true
+  $('run').disabled = true
   $('stop').style.display = 'inline-block'
   $('stop').disabled = false
   $('stop_collapsed').style.display = 'inline-block'
   $('stop_collapsed').disabled = false
   $('status_bar').style.display = 'block'
   $('bus_strip').style.display = 'none'
-  $('view_switch').style.display = 'flex'
+  $('status_nav_row').style.display = 'flex'
   $('progress_track').style.display = 'block'
   $('progress_fill').style.width = '0%'
   $('export_group').style.display = 'flex'
+  $('kpi_chips').replaceChildren()
   setActiveView('events')
 
   data = []
@@ -1479,18 +1843,18 @@ async function start(demo) {
   applyFiltersAndSort()
 
   try {
-    // Stage 1: Visual scan only (skip_dispatch=1)
     for (const file of files) {
       if (stopRequested) break
       const name = file.webkitRelativePath || file.name
-      $('status_text').textContent = `${activeBatchPrefix}（阶段 1/2 视觉扫描）：${data.length + 1} / ${files.length}（${name}）`
+      $('status_text').textContent = `${activeBatchPrefix}（1/2 视觉扫描）：${data.length + 1} / ${files.length}（${name}）`
       const fd = new FormData()
       fd.append('day', day)
       fd.append('csv', sheet)
       fd.append('image', file, name)
-      fd.append('mode', demo ? 'demo' : 'live')
+      fd.append('mode', 'live')
+      fd.append('yolo_mode', selectedYoloMode)
       fd.append('enhance', '1')
-      fd.append('use_cache', useCache)
+      fd.append('use_cache', '1')
       fd.append('skip_dispatch', '1')
       codes.forEach(c => fd.append('code', c))
 
@@ -1515,24 +1879,26 @@ async function start(demo) {
       if (!selectedRef) selectRef(ref, false)
     }
 
-    // Stage 2: Batch bus arbitration (dedup, near-class merge, priority preemption) + multi-role Todo dispatch
     if (data.length) {
-      $('status_text').textContent = `${activeBatchPrefix}（阶段 2/2 总线仲裁与多职责派单中…）`
+      $('status_text').textContent = `${activeBatchPrefix}（2/2 总线仲裁与多职责派单中…）`
       activeBatchFinishedLabel = stopRequested ? '已停止' : '完成'
-      await runBatchBusArbitration(demo)
+      await runBatchBusArbitration()
+      showToast(stopRequested ? `已停止扫描（已完成 ${data.length} 张）` : `分析完成：共 ${data.length} 张图像已进入复核`, stopRequested ? 'warn' : 'ok', 2800)
     } else {
       activeBatchFinishedLabel = '已停止'
       updateStatusSummary(activeBatchPrefix, files.length, activeBatchFinishedLabel)
     }
   } catch (e) {
     $('status_text').textContent = `总线仲裁失败：${String(e)}`
+    showToast('总线仲裁失败：' + String(e), 'err', 4000)
   } finally {
     abortController = null
+    $('progress_track').style.display = 'none'
     $('stop').style.display = 'none'
     $('stop').disabled = true
     $('stop_collapsed').style.display = 'none'
     $('stop_collapsed').disabled = true
-    $('demo').disabled = $('run').disabled = false
+    $('run').disabled = false
   }
 }
 
@@ -1549,7 +1915,7 @@ async function openHistory() {
     const table = make('table', '', 'history-table')
     const thead = make('thead', '')
     const hr = make('tr', '')
-    for (const h of ['工单号', '日期', '关联文件', '风险项', '负责职责', '派遣人员', '派单状态 / 部门通知']) {
+    for (const h of ['工单号', '日期', '关联文件', '风险项', '负责职责', '派遣人员', '今日值班', '状态', '派单状态 / 部门通知']) {
       hr.append(make('th', h))
     }
     thead.append(hr)
@@ -1567,6 +1933,8 @@ async function openHistory() {
         make('td', `${r.code || ''} ${r.name || ''}`),
         make('td', o.role || '—'),
         make('td', p.name ? `${p.name}（${p.id}）` : '待人工处理'),
+        make('td', o.duty_status ? '是' : '否'),
+        make('td', o.completed ? '已完成' : '待处理'),
         make('td', `${o.dispatch_type || (o.is_emergency_fallback ? '应急兜底' : '专责派单')}${notify ? ' · 通知 ' + notify : ''}`),
       )
       tbody.append(tr)
@@ -1580,14 +1948,19 @@ async function openHistory() {
 
 function download(name, text) {
   const a = make('a', '')
-  a.href = URL.createObjectURL(new Blob([text]))
+  const blobUrl = URL.createObjectURL(new Blob([text]))
+  a.href = blobUrl
   a.download = name
   a.click()
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1500)
 }
 
-$('save').onclick = () => download('总线仲裁与派单结果.json', JSON.stringify({ batch: batchResult, items: data }, null, 2))
+$('save').onclick = () => {
+  download('总线仲裁与派单结果.json', JSON.stringify({ batch: batchResult, items: data }, null, 2))
+  showToast('已导出 JSON 结果文件', 'ok', 2000)
+}
 $('table').onclick = () => {
-  const rows = [['工单号', '风险编码', '风险等级', '风险名称', '负责职责', '派遣姓名', '员工编号', '派单类型', '排队位次', '是否完成', '通知上级部门', '关联图像数', '关联图像', '依据说明']]
+  const rows = [['工单号', '风险编码', '风险等级', '风险名称', '负责职责', '派遣姓名', '员工编号', '今日是否值班', '派单类型', '排队位次', '是否完成', '通知上级部门', '关联图像数', '关联图像', '现场处置建议', '依据说明']]
   if (batchResult && batchResult.incidents) {
     for (const inc of batchResult.incidents) {
       for (const a of (inc.role_assignments || [])) {
@@ -1595,9 +1968,10 @@ $('table').onclick = () => {
         const done = a.ticket && completedTickets.has(a.ticket) ? '是' : '否'
         rows.push([
           a.ticket || '', inc.code, inc.level, inc.name, a.role || '',
-          p.name || '', p.id || '', a.dispatch_type || '',
+          p.name || '', p.id || '', a.duty_status ? '是' : '否', a.dispatch_type || '',
           a.queue_pos || '', done, (a.notify_departments || []).join('、'),
-          (inc.source_files || []).length, (inc.source_files || []).join('、'), a.reason || '',
+          (inc.source_files || []).length, (inc.source_files || []).join('、'),
+          inc.action_plan || a.action_plan || '', a.reason || '',
         ])
       }
     }
@@ -1605,6 +1979,7 @@ $('table').onclick = () => {
   download('派单工单.csv', '\ufeff' + rows.map(row =>
     row.map(v => '"' + String(v ?? '').replace(/^([\s=+@-])/, "'$1").replaceAll('"', '""') + '"').join(',')
   ).join('\r\n'))
+  showToast('已导出 CSV 派单工单表', 'ok', 2000)
 }
 
 init()

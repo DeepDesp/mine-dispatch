@@ -118,22 +118,64 @@ def resize_patch_aligned(rgb_np: np.ndarray, max_edge: int = DEFAULT_MAX_EDGE):
     return resized, [orig_w, orig_h], [new_w, new_h], raw_est_tokens, proc_est_tokens, token_saved_pct
 
 
-def preprocess_image(raw_bytes: bytes, enhance: bool = True, max_edge: int | None = None):
-    """Full preprocessing entry point returning (jpeg_bytes, data_uri, meta_dict)."""
+def _resolve_max_edge(max_edge: int | None = None) -> int:
     if max_edge is None:
         try:
             max_edge = int(os.getenv("MINE_MAX_EDGE", str(DEFAULT_MAX_EDGE)))
         except ValueError:
             max_edge = DEFAULT_MAX_EDGE
-    max_edge = max(280, min(max_edge, 2560))
+    return max(280, min(max_edge, 2560))
 
+
+def quick_inspect_image(raw_bytes: bytes, max_edge: int | None = None) -> tuple[np.ndarray, dict]:
+    """Fast decode + blank-frame gate WITHOUT CLAHE, blur check, resize, JPEG or base64 encoding."""
+    edge = _resolve_max_edge(max_edge)
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     im = Image.open(io.BytesIO(raw_bytes))
     if im.width * im.height > MAX_PIXELS:
         raise ValueError("图像尺寸过大（超过 2500 万像素）")
     im = ImageOps.exif_transpose(im).convert("RGB")
     rgb_np = np.asarray(im, dtype=np.uint8)
+    h, w = rgb_np.shape[:2]
 
+    gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY)
+    mean_luma = float(np.mean(gray))
+    std_luma = float(np.std(gray))
+    skip_vision = std_luma < BLANK_STD_THRESHOLD
+    skip_reason = (
+        "画面纯黑/纯白或无有效纹理（std_luma < 4.0），已本地拦截免调视觉 API"
+        if skip_vision
+        else ""
+    )
+
+    quick_meta = {
+        "preprocess_version": PREPROCESS_VERSION,
+        "max_edge": edge,
+        "orig_size": [w, h],
+        "proc_size": [w, h],
+        "raw_kb": round(len(raw_bytes) / 1024, 1),
+        "jpeg_kb": 0.0,
+        "mean_luma": round(mean_luma, 1),
+        "std_luma": round(std_luma, 1),
+        "skip_vision": skip_vision,
+        "skip_reason": skip_reason,
+        "enhanced": False,
+        "sharpened": False,
+        "lazy_skipped": True,
+        "sha256": sha256,
+    }
+    return rgb_np, quick_meta
+
+
+def encode_for_vlm(
+    rgb_np: np.ndarray,
+    raw_bytes_len: int,
+    sha256: str,
+    enhance: bool = True,
+    max_edge: int | None = None,
+) -> tuple[bytes, str, dict]:
+    """Full underground CLAHE + 28x28 patch-aligned resize + JPEG/base64 encoding for VLM calls."""
+    edge = _resolve_max_edge(max_edge)
     diag = analyze_quality(rgb_np)
     enhanced = False
     sharpened = False
@@ -142,7 +184,7 @@ def preprocess_image(raw_bytes: bytes, enhance: bool = True, max_edge: int | Non
         proc_np, enhanced, sharpened = enhance_underground(rgb_np, diag)
 
     resized_np, orig_size, proc_size, raw_tok, proc_tok, token_saved_pct = resize_patch_aligned(
-        proc_np, max_edge=max_edge
+        proc_np, max_edge=edge
     )
 
     out_im = Image.fromarray(resized_np, mode="RGB")
@@ -153,20 +195,68 @@ def preprocess_image(raw_bytes: bytes, enhance: bool = True, max_edge: int | Non
 
     meta = {
         "preprocess_version": PREPROCESS_VERSION,
-        "max_edge": max_edge,
+        "max_edge": edge,
         "orig_size": orig_size,
         "proc_size": proc_size,
         "raw_est_tokens": raw_tok,
         "proc_est_tokens": proc_tok,
         "token_saved_pct": token_saved_pct,
-        "raw_kb": round(len(raw_bytes) / 1024, 1),
+        "raw_kb": round(raw_bytes_len / 1024, 1),
         "jpeg_kb": round(len(jpeg_bytes) / 1024, 1),
         **diag,
         "enhanced": enhanced,
         "sharpened": sharpened,
+        "lazy_skipped": False,
         "sha256": sha256,
     }
     return jpeg_bytes, data_uri, meta
+
+
+def build_visual_prompt_uri(
+    rgb_np: np.ndarray,
+    bboxes_1000: list[list[int]],
+    enhance: bool = True,
+    max_edge: int | None = None,
+) -> str:
+    """Draw red candidate bounding boxes onto image, apply optional CLAHE, align to 28x28, and return data URI."""
+    edge = _resolve_max_edge(max_edge)
+    vis = rgb_np.copy()
+    h, w = vis.shape[:2]
+    thick = max(2, w // 400)
+    for box in bboxes_1000 or []:
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        x1 = max(0, min(w - 1, int(round(box[0] / 1000.0 * w))))
+        y1 = max(0, min(h - 1, int(round(box[1] / 1000.0 * h))))
+        x2 = max(0, min(w - 1, int(round(box[2] / 1000.0 * w))))
+        y2 = max(0, min(h - 1, int(round(box[3] / 1000.0 * h))))
+        if x2 > x1 and y2 > y1:
+            cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 0, 0), thick)
+
+    if enhance:
+        lab = cv2.cvtColor(vis, cv2.COLOR_RGB2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        l_enh = clahe.apply(l_ch)
+        vis = cv2.cvtColor(cv2.merge([l_enh, a_ch, b_ch]), cv2.COLOR_LAB2RGB)
+
+    resized_np, *_ = resize_patch_aligned(vis, max_edge=edge)
+    out_im = Image.fromarray(resized_np, mode="RGB")
+    buf = io.BytesIO()
+    out_im.save(buf, "JPEG", quality=86, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def preprocess_image(raw_bytes: bytes, enhance: bool = True, max_edge: int | None = None):
+    """Full preprocessing entry point returning (jpeg_bytes, data_uri, meta_dict)."""
+    rgb_np, quick_meta = quick_inspect_image(raw_bytes, max_edge=max_edge)
+    return encode_for_vlm(
+        rgb_np,
+        len(raw_bytes),
+        quick_meta["sha256"],
+        enhance=enhance,
+        max_edge=quick_meta["max_edge"],
+    )
 
 
 def _make_comparison(raw_bytes: bytes, proc_jpeg: bytes, label: str) -> Image.Image:

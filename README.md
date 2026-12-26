@@ -1,13 +1,14 @@
 # 井下违规隐患智能派单系统
 
-2026 年人工智能专业综合设计 · 进阶题三。前后端分离（Flask 后端 + 纯离线原生 HTML / CSS / JS 前端），采用无重型框架的固定 Prompt 双 Agent 架构：本地图像前处理 → Agent 1（两阶段场景路由与视觉审查，输出可选定位框 `bboxes`）→ Agent 2（4 级值班派单与缺岗/满载升级）→ 存疑二元人工仲裁闭环。仅供本地课程实验，真实井下隐患须由现场专业人员复核。
+2026 年人工智能专业综合设计 · 进阶题三。前后端分离（Flask 后端 + 纯离线原生 HTML / CSS / JS 前端），采用 **边端 YOLO11s 预检 + 云端双 Agent 视觉提示级联架构**（`v4.3-visual-prompted-cascade`）：本地 `onnxruntime` 运行轻量化 `YOLO11s` 检测器（`36.35 MB`，延迟前处理 + RGB 直推，CPU `~102 ms/张`）→ 置信非大块煤场景走快路径（输出像素级 `bboxes`），大块煤候选走**红框叠加 CLAHE 视觉提示 VLM 复核**，灰区/零检出按需升云交 Agent 1（`qwen3.8-max`）复核 → Agent 2（`qwen-plus`）完成**事件级多职责协同派单与现场处置建议生成**（含真实原始 JSON 与 4 级值班兜底）→ 存疑二元人工仲裁闭环。仅供本地课程实验，真实井下隐患须由现场专业人员复核。
 
 ## 资料与记录
 
 - [精简技术与评测记录（TRAINING_LOG.md）](TRAINING_LOG.md)
 - [28 个离线派单用例（docs/cases.json）](docs/cases.json) — 运行 `python check_cases.py` 复现（仅检验规则，不计作在线模型成绩）
-- [答辩 PPT（含备注）](docs/defense.pptx) · [PDF 预览](docs/defense.pdf) · [逐页讲稿](docs/talk.md)
-- [46 秒字幕演示视频](docs/demo.mp4) · [个人技术报告 Word](docs/report.docx) · [报告 PDF](docs/report.pdf)
+- [答辩 PPT（v4.3 10 页含备注）](docs/defense.pptx) · [PDF 预览](docs/defense.pdf) · [逐页讲稿与高频问答](docs/talk.md)
+- [个人技术报告 Word（v4.3 6 页图文版）](docs/report.docx) · [报告 PDF](docs/report.pdf)
+- [早期基线 46 秒字幕演示视频（未重录）](docs/demo.mp4)
 
 ---
 
@@ -16,14 +17,22 @@
 ### Windows 一键启动（推荐）
 直接双击项目根目录 **`start.bat`**：脚本会自动创建或校验项目内 `.venv`，安装 `requirements.txt`，启动 Flask 服务并自动打开 `http://127.0.0.1:5080`。
 
-### 命令行手动启动
+### 命令行手动启动（Windows）
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe app.py
 ```
 
-访问 `http://127.0.0.1:5080` 后，点击 **「试跑模拟样例」** 即可**免 API 密钥**体验 7 张真实矿井样例图（覆盖正常沉底、专责派单、一线缺岗应急兜底、专责满载转应急、全员满载升级与休班召回推荐、高风险摔倒、以及 1 张存疑样例的二元人工仲裁）。模拟模式不会写入数据库。
+### 命令行手动启动（macOS / Linux）
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python app.py
+```
+
+访问 `http://127.0.0.1:5080` 后，上传监控图片（单选/多选/整目录或拖拽）与当日值班表 CSV（可点击「下载模板」），勾选监控风险项 `R01–R08` 后点击 **「开始分析」** 即可运行完整流程（无云端 API Key 时会自动以本地 `YOLO11s` 离线检测模式运行）。
 
 ---
 
@@ -46,6 +55,7 @@ python -m venv .venv
 | `MINE_DISABLE_THINKING` | `1` | 透传 `enable_thinking=False`，避免推理型多模态模型长思考超时（实测 `qwen3.8-max` 单次路由提速约 **6×**） |
 | `MINE_MAX_EDGE` | `1008` | 本地按 Qwen-VL `28×28` Patch 对齐缩放长边（60 图实测视觉 Token **−73.6%**） |
 | `MINE_TIMEOUT` | `90` | 单次模型请求超时时间（秒） |
+| `MINE_YOLO_MODE` | `hybrid` | 本地 `YOLO11s` ONNX 预检模式：`hybrid`（默认，边端主控快路径 + 灰区/零检出升云 VLM）｜ `yolo_only`（纯本地离线，**无需 API Key**）｜ `vlm_only`（纯大模型） |
 | `MINE_JSON_MODE` | （可选 `1`） | 若服务商支持强制 JSON 输出模式，可设为 `1` |
 
 ### 3. 分角色跨平台配置（可选）
@@ -78,13 +88,13 @@ python -m venv .venv
 - 职责匹配同时检索 **`工作职责 + 所属部门`**（例如 `班组长` 可匹配 `一班班组长`）；应急值班岗位的职责或部门须包含 **`应急`** 二字。
 
 ### 4. 总线仲裁、多职责协同派单与 Todo 排队
-- **两阶段批处理**：阶段 1 逐图完成视觉采集（`/scan` `skip_dispatch=1`），阶段 2 由 `POST /batch/arbitrate` 执行**总线仲裁**：同类去重（多张同编码合并为 1 条主工单，拦截重复派单）、近类升级（`R01+R02 → R02`、`R03+R04 → R05`）与全局优先级抢占（`高风险 > 中风险`）。
+- **两阶段批处理**：阶段 1 逐图完成视觉采集（`/scan` `skip_dispatch=1`），阶段 2 由 `POST /batch/arbitrate` 执行**总线仲裁**：同类去重（多张同编码合并为 1 条主工单，拦截重复派单）、近类升级（`R01+R02 → R02`、`R03+R04 → R05`）与全局优先级抢占（`高风险 > 中风险`），并对每条合并事件调用 1 次 Agent 2（`BATCH_DISPATCH_PROMPT`）输出真实原始 JSON、协同选人、调度依据与井下现场处置建议 `action_plan`（后端候选白名单防幻觉兜底，且按 `batch_id` 原子更新杜绝重复工单）。
 - **多职责全落位（严格对照 `风险列表.xls`，不改 `值班表.csv`）**：
   1. 空闲专责直派（`专责派单`）；
   2. 职责全员缺岗 → 通知其对应上级部门（如 `生产部`）+ 派给在班应急人员顶岗（`缺岗·应急兜底` / `缺岗·应急排队`）；
   3. 专责满载 → 优先空闲应急分流并通知上级部门（`专责满载·应急分流`）；若应急也满载则按最小负载**排入 Todo 队列排队处理**（`人手满载·排队处理`，高危自动插队）；
   4. 无任何可用人员时转人工处理。
-- **双视图看板**：支持一键切换 **`监控事件与复核`**（含合并证据图切换与存疑二元仲裁）与 **`派单总览 · 人员 Todo`**（3 分类：`有单执行中` 支持实时 `标记完成` 顺延队列 / `在班空闲` / `休班与部门通知`）。
+- **双视图看板**：支持一键切换 **`监控事件与复核`**（含合并证据图切换、显式「今日值班：是/否」标签、Agent 2 现场处置建议、双 Agent 原始 JSON 对照与存疑二元仲裁）与 **`派单总览 · 人员 Todo`**（3 分类：`有单执行中` 支持实时 `标记完成` 顺延队列并经 `PATCH /orders/<ticket>` 持久化 / `在班空闲` / `休班与部门通知`）。
 
 ### 5. 存疑二元人工仲裁规则
 - **AI 判定明确**的结果（正常、高/中风险、应急兜底、满载升级）直接由 Agent 2 自动派单，**不显示仲裁按钮**；
@@ -94,36 +104,46 @@ python -m venv .venv
   - **`没问题（无隐患）`**（直接归档为无隐患，不派单）。
 
 ### 6. 缓存、历史工单与数据合规
-- 视觉识别结果按精确 **`SHA-256 + 风险项 + 模型 + Prompt/前处理版本 + 分辨率 + 增强开关`** 缓存在本地 SQLite（`vision_cache`）；若需强制重新调用模型，请勾选界面上的 **「忽略本地缓存，重新调用识别」**。
-- 在线工单、值班快照与仲裁审计均保存在本机 `orders.sqlite`（已 `.gitignore`），**不会向外部人员发送真实通知**。
+- 视觉识别结果按精确 **`SHA-256 + 风险项 + 模型 + Prompt/前处理版本 + 分辨率 + 增强开关 + YOLO 模式与版本`** 缓存在本地 SQLite（`vision_cache`），批处理默认启用缓存（`use_cache=1`）；模型、提示词或预处理版本变更后会自动失效重建。
+- 在线工单（按 `batch_id` 原子替换更新，避免人工仲裁引发重复入库）、值班快照与仲裁审计均保存在本机 `orders.sqlite`（WAL 模式，已 `.gitignore`），**不会向外部人员发送真实通知**。
 - 在线分析会将监控图像与候选员工编号、岗位、部门等信息发送至所配 API 服务商，请仅使用课程授权数据；若遇 `HTTPError 404/503`，请检查 `.env` 中所选模型名是否在账号下可用或稍后重试。
 
 ---
 
 ## 接口、测试与基准评测
 
-### 核心后端接口（POST 接口均校验请求头 `X-Mine: 1`）
+### 核心后端接口（写接口均校验请求头 `X-Mine: 1`）
 - `GET /config` — 返回当前模型配置状态、版本号与官方 `R01–R08` 风险定义
-- `GET /orders` — 读取本地 `orders.sqlite` 历史工单与仲裁状态
+- `GET /orders` — 读取本地 `orders.sqlite` 历史工单与仲裁/完成状态
+- `PATCH /orders/<ticket>` — 持久化更新工单完成状态（`{"completed": true/false}`）
 - `POST /roster/preview` — 解析值班表 CSV，返回日期、缺岗摘要与全员快照
 - `POST /scan` — 执行前处理、两阶段 Agent 1 识别与可选单图派单（批处理时传 `skip_dispatch=1`）
-- `POST /batch/arbitrate` — 执行批次总线仲裁（去重/近类合并/优先级抢占）、多职责全落位派单与 Todo 队列生成，返回 3 分类人员总览与部门通知汇总
-- `POST /arbitrate` — 提交存疑人工仲裁审计记录（模拟模式不落库）
+- `POST /batch/arbitrate` — 执行批次总线仲裁（去重/近类合并/优先级抢占）、事件级 Agent 2 协同派单（支持 `batch_id` 原子替换）与 Todo 队列生成
+- `POST /arbitrate` — 提交存疑人工仲裁审计记录（批处理场景传 `persist_order: false`，由 `/batch/arbitrate` 统一落库）
 
 ### 离线回归验证
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_app.py   # 17/17 单元测试
-.\.venv\Scripts\python.exe check_cases.py                # 28 个离线派单用例
+.\.venv\Scripts\python.exe -m unittest -v test_app.py   # 22/22 单元测试
+.\.venv\Scripts\python.exe check_cases.py                # 28 个离线派单用例（可独立运行）
 node --check web\main.js                                 # 前端脚本语法校验
 ```
 
-### 在线基准评测（可选）
+### 在线 / 离线基准评测（支持 `--yolo-mode`）
 ```powershell
-# 可通过参数或环境变量 MINE_DATASET_DIR / MINE_ROSTER_CSV 指定本地数据集与值班表路径
+# 纯本地 YOLO11s 离线评测（0 API 费用，Windows CPU 约 14 秒跑完 60 张）
+.\.venv\Scripts\python.exe eval_benchmark.py --yolo-mode yolo_only --use-cache 0 --no-emergency-test
+
+# 边端级联端到端评测（需在 .env 配置 API Key）
 .\.venv\Scripts\python.exe eval_benchmark.py --check-api
-.\.venv\Scripts\python.exe eval_benchmark.py --smoke
+.\.venv\Scripts\python.exe eval_benchmark.py --yolo-mode hybrid --use-cache 0
 .\.venv\Scripts\python.exe eval_benchmark.py --dataset <数据集目录> --roster <值班表.csv>
 ```
+
+---
+
+## 本地 `YOLO11s` ONNX 轻量化模型（`models/`）
+- 模型权重：[`models/mine_yolo11s_960_fp32.onnx`](models/mine_yolo11s_960_fp32.onnx)（**`36.35 MB`**，`< 50 MB`）+ 内部验证集标定阈值 [`models/mine_yolo11s_960_meta.json`](models/mine_yolo11s_960_meta.json)（独立推理模块 [`detector.py`](detector.py)，仅依赖 `onnxruntime` + `opencv-python-headless` + `numpy`，无 PyTorch/Ultralytics 依赖）。
+- 60 张官方盲测集（训练阶段按 `SHA-256` 严格剔除全部 57 条精确匹配帧）：精确匹配率由零样本 VLM 的 **`43.3%`** 提升至 `YOLO11s` **`73.3%`（44/60，`+30.0%`）**；`v4.3` 视觉提示级联初版达 **`75.0%`（45/60，精确率 `83.3%`、特异度 `91.2%`）**，`v4.3.1` 增补高危 `R02` 双模型冲突保护（精确匹配 `44/60`，精确率 `78.9%`、特异度 `88.2%`，精准将 `LC-N-03`、`LC-P-06`、`GP-N-12` 转存疑人审）；延迟前处理使纯本地 60 图耗时降至 **`9.17 s`（`104.2 ms/张`）**，云端 Agent 1 VLM 调用较 `v3.1` 减少 **`87.1%`**（`124 → 16`），KPI 1 双 Agent JSON 解析率（`39/39`）与 Agent 2 独立/应急专项（`23/23 & 4/4`）均 **`100.0%`**。详见 [`TRAINING_LOG.md`](TRAINING_LOG.md) 与 `PROJECT_DEV_ROADMAP.md`（Stage 4–6）。
 
 ---
 

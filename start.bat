@@ -10,7 +10,7 @@ if not exist "%PY%" (
 )
 
 echo [2/3] 检查运行依赖 ...
-"%PY%" -c "import flask,PIL,numpy,cv2" >nul 2>&1
+"%PY%" -c "import flask,PIL,numpy,cv2,onnxruntime" >nul 2>&1
 if errorlevel 1 (
   "%PY%" -m pip install -r requirements.txt
   if errorlevel 1 goto fail

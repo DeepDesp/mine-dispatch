@@ -191,7 +191,7 @@ def check_api():
     print(f"Agent 1 (vision):   url={v_cfg['url']} | model={v_cfg['model']}")
     print(f"Agent 2 (dispatch): url={d_cfg['url']} | model={d_cfg['model']}")
     if is_placeholder_key(v_cfg["key"]) or is_placeholder_key(d_cfg["key"]):
-        print("错误：检测到未填入真实 API Key（仍为占位符或为空）。请先编辑 E:\\antigravity\\mine-dispatch\\.env。")
+        print("错误：检测到未填入真实 API Key（仍为占位符或为空）。请先编辑项目根目录的 .env 文件。")
         return 2
 
     # 1) Minimal Agent 2 text probe
@@ -295,9 +295,11 @@ def evaluate_live(args, samples: list[dict]) -> int:
     r_cfg = app.get_model_config("router")
     v_cfg = app.get_model_config("vision")
     d_cfg = app.get_model_config("dispatch")
-    if is_placeholder_key(r_cfg["key"]) or is_placeholder_key(v_cfg["key"]) or is_placeholder_key(d_cfg["key"]):
-        print("错误：检测到未填入真实 API Key（仍为占位符或为空）。请先编辑 E:\\antigravity\\mine-dispatch\\.env。")
-        return 2
+    yolo_mode = (getattr(args, "yolo_mode", None) or "hybrid").strip().lower()
+    if yolo_mode != "yolo_only":
+        if is_placeholder_key(r_cfg["key"]) or is_placeholder_key(v_cfg["key"]) or is_placeholder_key(d_cfg["key"]):
+            print("错误：检测到未填入真实 API Key（仍为占位符或为空）。请先编辑 .env 文件。")
+            return 2
 
     roster_bytes = Path(args.roster).read_bytes()
     all_people = app.roster_for_day(roster_bytes, app.parse_date(args.day))
@@ -307,6 +309,9 @@ def evaluate_live(args, samples: list[dict]) -> int:
     a1_valid_calls = 0
     a1_cache_hits = 0
     a1_sample_ok = 0
+    router_skipped_cnt = 0
+    vlm_skipped_cnt = 0
+    yolo_latencies: list[float] = []
 
     a2_calls = 0
     a2_valid_calls = 0
@@ -327,7 +332,7 @@ def evaluate_live(args, samples: list[dict]) -> int:
     misclassified: list[dict] = []
 
     print(
-        f"开始评测 {len(samples)} 张样本 | R={r_cfg['model']} | A1={v_cfg['model']} | A2={d_cfg['model']} "
+        f"开始评测 {len(samples)} 张样本 | yolo_mode={yolo_mode} | R={r_cfg['model']} | A1={v_cfg['model']} | A2={d_cfg['model']} "
         f"| prompt={app.PROMPT_VERSION} | enhance={args.enhance} | use_cache={args.use_cache}"
     )
 
@@ -339,6 +344,7 @@ def evaluate_live(args, samples: list[dict]) -> int:
             headers={"X-Mine": "1"},
             data={
                 "mode": "live",
+                "yolo_mode": yolo_mode,
                 "code": ALL_CODES,
                 "day": args.day,
                 "enhance": str(args.enhance),
@@ -362,15 +368,24 @@ def evaluate_live(args, samples: list[dict]) -> int:
         agent1 = body.get("agent1")
         attempts1 = body.get("attempts") or []
         orders = body.get("agent2") or []
+        yolo_meta = body.get("yolo") or {}
+        if yolo_meta.get("enabled"):
+            yolo_latencies.append(float(yolo_meta.get("latency_ms") or 0.0))
 
         if cache_hit:
             a1_cache_hits += 1
         else:
             a1_stats = body.get("agent1_stats")
-            if a1_stats and a1_stats.get("total_calls", 0) > 0:
+            if a1_stats and a1_stats.get("router_skipped"):
+                router_skipped_cnt += 1
+            if a1_stats and a1_stats.get("vlm_skipped"):
+                vlm_skipped_cnt += 1
+            if a1_stats and a1_stats.get("vlm_skipped"):
+                pass
+            elif a1_stats and a1_stats.get("total_calls", 0) > 0:
                 a1_calls += int(a1_stats["total_calls"])
                 a1_valid_calls += int(a1_stats["valid_calls"])
-            else:
+            elif attempts1:
                 a1_calls += len(attempts1)
                 if agent1 is not None:
                     a1_valid_calls += 1
@@ -533,7 +548,7 @@ def evaluate_live(args, samples: list[dict]) -> int:
         )
 
     emergency_res = None
-    if args.emergency_test:
+    if args.emergency_test and yolo_mode != "yolo_only":
         print("运行应急兜底专项评测（Agent 2 真实调用，4 场景）...")
         emergency_res = run_emergency_suite(all_people)
         a2_calls += emergency_res["a2_calls"]
@@ -563,6 +578,7 @@ def evaluate_live(args, samples: list[dict]) -> int:
 
     summary = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "yolo_mode": yolo_mode,
         "router_model": r_cfg["model"],
         "vision_model": v_cfg["model"],
         "dispatch_model": d_cfg["model"],
@@ -571,6 +587,9 @@ def evaluate_live(args, samples: list[dict]) -> int:
         "use_cache": bool(args.use_cache),
         "samples_total": len(samples),
         "elapsed_sec": round(elapsed, 2),
+        "yolo_router_skipped": router_skipped_cnt,
+        "yolo_vlm_skipped": vlm_skipped_cnt,
+        "yolo_avg_ms": round(sum(yolo_latencies) / len(yolo_latencies), 1) if yolo_latencies else None,
         "kpi1_json_parse": {
             "a1_valid_calls": a1_valid_calls,
             "a1_live_calls": a1_calls,
@@ -636,7 +655,9 @@ def evaluate_live(args, samples: list[dict]) -> int:
         return "N/A(全部命中缓存)" if val is None else f"{val * 100:.1f}%"
 
     print("\n================ 评测汇总 ================")
-    print(f"耗时: {elapsed:.1f}s | 缓存命中: {a1_cache_hits}/{len(samples)} | 报告: {out_path}")
+    print(f"模式: {yolo_mode} | 耗时: {elapsed:.1f}s | 缓存命中: {a1_cache_hits}/{len(samples)} | 跳过1A路由: {router_skipped_cnt} | 跳过VLM: {vlm_skipped_cnt} | 报告: {out_path}")
+    if yolo_latencies:
+        print(f"本地 YOLO11s 平均推理耗时: {sum(yolo_latencies)/len(yolo_latencies):.1f} ms/张")
     print(f"KPI 1 - Agent 1 JSON 调用解析率: {_pct(a1_rate)} ({a1_valid_calls}/{a1_calls}) | 样本成功率: {a1_sample_ok}/{len(samples)}")
     print(f"KPI 1 - Agent 2 JSON 调用解析率: {_pct(a2_rate)} ({a2_valid_calls}/{a2_calls})")
     print(f"KPI 1 - 双 Agent 合计调用解析率: {_pct(dual_rate)} (考核线 >= 85%)")
@@ -676,8 +697,9 @@ def main():
     parser.add_argument("--check-api", action="store_true", help="仅检测 API Key 与双模型连通性")
     parser.add_argument("--enhance", type=int, choices=[0, 1], default=1)
     parser.add_argument("--use-cache", type=int, choices=[0, 1], default=1)
+    parser.add_argument("--yolo-mode", choices=["hybrid", "yolo_only", "vlm_only"], default="hybrid")
     parser.add_argument("--emergency-test", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--out", default=r"logs\benchmark_latest.json")
+    parser.add_argument("--out", default="logs/benchmark_latest.json")
     args = parser.parse_args()
 
     if args.check_api:
