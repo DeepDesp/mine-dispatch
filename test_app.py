@@ -326,8 +326,8 @@ class TestMineDispatch(unittest.TestCase):
 
     def test_13_static_ui_and_fallback_demo(self):
         for route_path in ("/", "/style.css", "/main.js", "/data.html"):
-            r = self.client.get(route_path)
-            self.assertEqual(r.status_code, 200, f"{route_path} returned {r.status_code}")
+            with self.client.get(route_path) as r:
+                self.assertEqual(r.status_code, 200, f"{route_path} returned {r.status_code}")
 
         res = self._scan(mode="demo", codes=tuple(app.RISKS.keys()), filename="FALLBACK.png")
         self.assertEqual(res.status_code, 200)
@@ -667,7 +667,8 @@ class TestMineDispatch(unittest.TestCase):
         )
         self.assertEqual(self.client.get("/orders").json, [])
 
-        # 2) R03 + R04 merge upgrade -> R05 (2 roles: 支护维护, 安全管理) with NO dept notification when both idle
+        # 2) Cross-image R03 (gp1.jpg) + R04 (gp2.jpg) must NOT fabricate R05 across separate images
+        # (per risks.json R05 requires both anomalies in the SAME image); R04 (High) preempts R03 (Mid).
         r_gp = self.client.post(
             "/batch/arbitrate",
             headers={"X-Mine": "1"},
@@ -681,9 +682,9 @@ class TestMineDispatch(unittest.TestCase):
                 "staff": people,
             },
         ).json
-        self.assertEqual([i["code"] for i in r_gp["incidents"]], ["R05"])
+        self.assertEqual([i["code"] for i in r_gp["incidents"]], ["R04", "R03"])
         self.assertEqual(len(r_gp["incidents"][0]["role_assignments"]), 2)
-        self.assertEqual(r_gp["dept_notifications"], [])
+        self.assertEqual(len(r_gp["incidents"][1]["role_assignments"]), 1)
 
         # 3) Exhaustion Todo queueing: 3x R06 + 1x R07 with only 2 安全管理 + 2 应急 -> must queue onto least-loaded & notify 安全监察部
         r_q = self.client.post(
@@ -1275,6 +1276,158 @@ class TestMineDispatch(unittest.TestCase):
         self.assertEqual(len(r_conf.json["agent1"]["risks"][0]["bboxes"]), 3)
         self.assertEqual(r_conf.json["agent2"], [])
         self.assertTrue(any("冲突" in n for n in r_conf.json["agent1"]["arbitration_notes"]))
+
+    def test_23_v432_camera_scope_dept_whitelist_and_vlm_verify_all(self):
+        people = app.roster_for_day(self.sample_csv.encode("utf-8"), date(2026, 12, 20))
+
+        # 1) Multi-camera R08 events (cam1/... vs cam2/...) must NEVER swallow each other into 1 ticket
+        r_multi = self.client.post(
+            "/batch/arbitrate",
+            headers={"X-Mine": "1"},
+            json={
+                "day": "2026-12-20",
+                "demo": True,
+                "events": [
+                    {"file": "cam1/tumble_a.jpg", "agent1": {"uncertain": False, "risks": [{"code": "R08", "evidence": "1号面摔倒"}]}},
+                    {"file": "cam1/tumble_b.jpg", "agent1": {"uncertain": False, "risks": [{"code": "R08", "evidence": "1号面连拍"}]}},
+                    {"file": "cam2/tumble_c.jpg", "agent1": {"uncertain": False, "risks": [{"code": "R08", "evidence": "2号面摔倒"}]}},
+                ],
+                "staff": people,
+            },
+        ).json
+        self.assertEqual(len(r_multi["incidents"]), 2)
+        self.assertEqual(sorted(len(i["source_files"]) for i in r_multi["incidents"]), [1, 2])
+        self.assertEqual(len({i["incident_key"] for i in r_multi["incidents"]}), 2)
+
+        # 2) Negated job/department titles must not falsely match specialist or emergency staff
+        neg_person = {"id": "EMP999", "name": "测试", "job": "非安全管理后勤", "dept": "非应急行政组", "parent": "综合部", "duty": True}
+        self.assertFalse(app.matches_role(neg_person, "安全管理"))
+        self.assertFalse(app.is_emergency(neg_person))
+
+        # 3) Parent-department whitelist strips LLM-hallucinated departments in both route() and /batch/arbitrate
+        hallucinated_a2 = json.dumps(
+            {
+                "id": "EMP001",
+                "matched_role": "安全管理",
+                "is_emergency_fallback": False,
+                "notify_departments": ["生产部", "虚构总经理办"],
+                "reason": "派给安全管理",
+            },
+            ensure_ascii=False,
+        )
+        with patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False), patch.object(
+            app, "ask", return_value=hallucinated_a2
+        ):
+            ord_single = app.route({"code": "R08", "evidence": "摔倒"}, people, demo=False)
+        self.assertEqual(ord_single["notify_departments"], ["生产部"])
+        self.assertNotIn("虚构总经理办", ord_single["notify_departments"])
+
+        hallucinated_batch_a2 = json.dumps(
+            {
+                "code": "R08",
+                "assignments": [
+                    {"role": "安全管理", "id": "EMP001", "is_emergency_fallback": False},
+                    {"role": "班组长", "id": "EMP011", "is_emergency_fallback": True},
+                ],
+                "notify_departments": ["生产部", "幻觉外部局"],
+                "reason": "协同指派",
+                "action_plan": "立即停机救援。",
+            },
+            ensure_ascii=False,
+        )
+        with patch.dict(os.environ, {"MINE_API_KEY": "test-key"}, clear=False), patch.object(
+            app, "ask", return_value=hallucinated_batch_a2
+        ):
+            r_wh = self.client.post(
+                "/batch/arbitrate",
+                headers={"X-Mine": "1"},
+                json={
+                    "day": "2026-12-20",
+                    "demo": False,
+                    "events": [{"file": "t1.jpg", "agent1": {"uncertain": False, "risks": [{"code": "R08", "evidence": "摔倒"}]}}],
+                    "staff": people,
+                },
+            ).json
+        self.assertEqual(r_wh["incidents"][0]["notify_departments"], ["生产部"])
+
+        # 4) System/User message role isolation on dispatch prompt
+        msgs = app._build_chat_messages(app.DISPATCH_PROMPT + '{"test":1}', None, "dispatch")
+        self.assertEqual([m["role"] for m in msgs], ["system", "user"])
+
+        # 5) High-confidence R01 (1 coal block >= 0.65) + VLM CLEAR triggers conflict protection instead of silent wipe
+        fake_hi_r01 = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 9.8,
+            "detections": [
+                {"cls": 0, "name": "large_coal", "conf": 0.72, "xyxy": [20.0, 30.0, 90.0, 95.0], "bbox_1000": [150, 250, 450, 600]}
+            ],
+            "grey_detections": [],
+            "counts": {"large_coal": 1},
+            "inferred_scene": "large_coal",
+            "confident_scene": False,
+            "proposed_risks": [
+                {"code": "R01", "evidence": "大块煤1处", "confidence": "high", "max_conf": 0.72, "bboxes": [[150, 250, 450, 600]], "bbox_source": "yolo"}
+            ],
+        }
+        vlm_clear = json.dumps({"code": "CLEAR", "count": 0, "visual_observations": "碎煤", "reason": "无大块煤"}, ensure_ascii=False)
+        with patch("app.detect_image_bytes", return_value=fake_hi_r01), patch("app.ask", return_value=vlm_clear), patch.dict(
+            os.environ, {"MINE_API_KEY": "test-key"}, clear=False
+        ):
+            r_r01_guard = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "use_cache": "0",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "coal_hi1.png"),
+                },
+            ).json
+        self.assertTrue(r_r01_guard["agent1"]["uncertain"])
+        self.assertEqual(r_r01_guard["agent1"]["risks"][0]["code"], "R01")
+
+        # 6) MINE_VLM_VERIFY_ALL=1 forces full VLM verification even on non-coal YOLO detections while keeping YOLO safety net
+        fake_r03 = {
+            "enabled": True,
+            "version": "test-v1",
+            "imgsz": 960,
+            "latency_ms": 9.0,
+            "detections": [{"cls": 2, "name": "gp_abnormal", "conf": 0.85, "xyxy": [10.0, 10.0, 80.0, 80.0], "bbox_1000": [100, 100, 400, 400]}],
+            "grey_detections": [],
+            "counts": {"gp_abnormal": 1},
+            "inferred_scene": "guard_plate",
+            "confident_scene": True,
+            "proposed_risks": [
+                {"code": "R03", "evidence": "护帮板异常", "confidence": "high", "max_conf": 0.85, "bboxes": [[100, 100, 400, 400]], "bbox_source": "yolo"}
+            ],
+        }
+        vlm_r03 = json.dumps({"visual_observations": "护帮板歪斜", "risks": [{"code": "R03", "evidence": "VLM复核确认歪斜", "confidence": "high"}], "uncertain": False}, ensure_ascii=False)
+        with patch("app.detect_image_bytes", return_value=fake_r03), patch("app.ask", return_value=vlm_r03) as m_vlm_all, patch.dict(
+            os.environ, {"MINE_API_KEY": "test-key", "MINE_VLM_VERIFY_ALL": "1"}, clear=False
+        ):
+            r_all = self.client.post(
+                "/scan",
+                headers={"X-Mine": "1"},
+                data={
+                    "mode": "live",
+                    "yolo_mode": "hybrid",
+                    "code": list(app.RISKS.keys()),
+                    "day": "2026-12-20",
+                    "use_cache": "0",
+                    "skip_dispatch": "1",
+                    "csv": (io.BytesIO(self.sample_csv.encode("utf-8")), "test.csv"),
+                    "image": (self._make_img(size=(320, 240)), "gp_verify_all.png"),
+                },
+            ).json
+        self.assertEqual(m_vlm_all.call_count, 1)
+        self.assertFalse(r_all["agent1_stats"]["vlm_skipped"])
+        self.assertEqual(r_all["agent1_stats"]["cascade_path"], "yolo_full_vlm_verify")
+        self.assertEqual(r_all["agent1"]["risks"][0]["bboxes"], [[100, 100, 400, 400]])
 
 
 if __name__ == "__main__":

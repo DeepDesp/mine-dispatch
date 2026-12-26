@@ -223,13 +223,14 @@ def build_visual_prompt_uri(
     vis = rgb_np.copy()
     h, w = vis.shape[:2]
     thick = max(2, w // 400)
+    pad = max(3, min(w, h) // 100)
     for box in bboxes_1000 or []:
         if not isinstance(box, (list, tuple)) or len(box) != 4:
             continue
-        x1 = max(0, min(w - 1, int(round(box[0] / 1000.0 * w))))
-        y1 = max(0, min(h - 1, int(round(box[1] / 1000.0 * h))))
-        x2 = max(0, min(w - 1, int(round(box[2] / 1000.0 * w))))
-        y2 = max(0, min(h - 1, int(round(box[3] / 1000.0 * h))))
+        x1 = max(0, min(w - 1, int(round(box[0] / 1000.0 * w)) - pad))
+        y1 = max(0, min(h - 1, int(round(box[1] / 1000.0 * h)) - pad))
+        x2 = max(0, min(w - 1, int(round(box[2] / 1000.0 * w)) + pad))
+        y2 = max(0, min(h - 1, int(round(box[3] / 1000.0 * h)) + pad))
         if x2 > x1 and y2 > y1:
             cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 0, 0), thick)
 

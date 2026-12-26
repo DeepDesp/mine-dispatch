@@ -146,7 +146,14 @@ def get_detector():
             _INIT_ERROR = "未安装 onnxruntime 依赖"
             return None, "", _META, _INIT_ERROR
         try:
-            sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+            sess_opts = ort.SessionOptions()
+            sess_opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 4))
+            sess_opts.inter_op_num_threads = 1
+            sess = ort.InferenceSession(
+                str(model_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
             _SESSION = sess
             _INPUT_NAME = sess.get_inputs()[0].name
             return _SESSION, _INPUT_NAME, _META, None

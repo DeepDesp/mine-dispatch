@@ -56,6 +56,7 @@ python app.py
 | `MINE_MAX_EDGE` | `1008` | 本地按 Qwen-VL `28×28` Patch 对齐缩放长边（60 图实测视觉 Token **−73.6%**） |
 | `MINE_TIMEOUT` | `90` | 单次模型请求超时时间（秒） |
 | `MINE_YOLO_MODE` | `hybrid` | 本地 `YOLO11s` ONNX 预检模式：`hybrid`（默认，边端主控快路径 + 灰区/零检出升云 VLM）｜ `yolo_only`（纯本地离线，**无需 API Key**）｜ `vlm_only`（纯大模型） |
+| `MINE_VLM_VERIFY_ALL` | （可选 `1`） | 设为 `1` 时对 `hybrid` 快路径检出的非大块煤隐患（`R03–R08`）也调用云端 VLM 复核输出原始 JSON（保留 YOLO 框兜底；默认 `0` 走边端快路径） |
 | `MINE_JSON_MODE` | （可选 `1`） | 若服务商支持强制 JSON 输出模式，可设为 `1` |
 
 ### 3. 分角色跨平台配置（可选）
@@ -88,7 +89,7 @@ python app.py
 - 职责匹配同时检索 **`工作职责 + 所属部门`**（例如 `班组长` 可匹配 `一班班组长`）；应急值班岗位的职责或部门须包含 **`应急`** 二字。
 
 ### 4. 总线仲裁、多职责协同派单与 Todo 排队
-- **两阶段批处理**：阶段 1 逐图完成视觉采集（`/scan` `skip_dispatch=1`），阶段 2 由 `POST /batch/arbitrate` 执行**总线仲裁**：同类去重（多张同编码合并为 1 条主工单，拦截重复派单）、近类升级（`R01+R02 → R02`、`R03+R04 → R05`）与全局优先级抢占（`高风险 > 中风险`），并对每条合并事件调用 1 次 Agent 2（`BATCH_DISPATCH_PROMPT`）输出真实原始 JSON、协同选人、调度依据与井下现场处置建议 `action_plan`（后端候选白名单防幻觉兜底，且按 `batch_id` 原子更新杜绝重复工单）。
+- **两阶段批处理**：阶段 1 逐图完成视觉采集（`/scan` `skip_dispatch=1`），阶段 2 由 `POST /batch/arbitrate` 执行**机位隔离（Camera-Scoped）总线仲裁**：同机位同类去重（多张同机位同编码合并为 1 条主工单，不同机位子目录/前缀如 `cam1/` vs `cam2/` 独立保留绝不吞单）、同机位大块煤近类升级（`R01+R02 → R02`；注：`R03+R04 → R05` 严格仅在**同一张图内**由单帧仲裁合并，不跨图片伪造复合 `R05`）与全局优先级抢占（`高风险 > 中风险`），并对每条合并事件调用 1 次 Agent 2（`BATCH_DISPATCH_PROMPT`，`system`/`user` 消息角色隔离）输出真实原始 JSON、协同选人、调度依据与井下现场处置建议 `action_plan`（后端对候选人 ID 与合法上级部门白名单双重防幻觉校验，且按 `batch_id` 原子更新杜绝重复工单）。
 - **多职责全落位（严格对照 `风险列表.xls`，不改 `值班表.csv`）**：
   1. 空闲专责直派（`专责派单`）；
   2. 职责全员缺岗 → 通知其对应上级部门（如 `生产部`）+ 派给在班应急人员顶岗（`缺岗·应急兜底` / `缺岗·应急排队`）；
@@ -123,7 +124,7 @@ python app.py
 
 ### 离线回归验证
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_app.py   # 22/22 单元测试
+.\.venv\Scripts\python.exe -m unittest -v test_app.py   # 23/23 单元测试（零警告）
 .\.venv\Scripts\python.exe check_cases.py                # 28 个离线派单用例（可独立运行）
 node --check web\main.js                                 # 前端脚本语法校验
 ```

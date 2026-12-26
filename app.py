@@ -213,13 +213,32 @@ def roster(raw: bytes, day: date) -> list[dict]:
     return [p for p in roster_for_day(raw, day) if p["duty"]]
 
 
+def _has_unnegated_term(text: str, term: str) -> bool:
+    if not text or not term or term not in text:
+        return False
+    for neg in (f"非{term}", f"无{term}", f"不参与{term}", f"免{term}"):
+        text = text.replace(neg, "")
+    return term in text
+
+
 def matches_role(person: dict, role: str) -> bool:
-    """Match required role against both job title (工作职责) and department (所属部门)."""
-    return role in (person.get("job") or "") or role in (person.get("dept") or "")
+    """Match required role against job title (工作职责) and department (所属部门), rejecting negated labels."""
+    return _has_unnegated_term(person.get("job") or "", role) or _has_unnegated_term(
+        person.get("dept") or "", role
+    )
 
 
 def is_emergency(person: dict) -> bool:
-    return "应急" in (person.get("job") or "") + (person.get("dept") or "")
+    return _has_unnegated_term(person.get("job") or "", "应急") or _has_unnegated_term(
+        person.get("dept") or "", "应急"
+    )
+
+
+def _valid_parent_departments(all_people: list[dict], allow_command_center: bool = False) -> set[str]:
+    valid = {(p.get("parent") or "").strip() for p in all_people if (p.get("parent") or "").strip()}
+    if allow_command_center:
+        valid.add("调度指挥中心")
+    return valid
 
 
 def roster_summary(people: list[dict]) -> dict:
@@ -508,6 +527,8 @@ def should_escalate_to_vlm(yolo_out: dict | None, codes: list[str]) -> tuple[boo
         confirmed_codes = {r["code"] for r in confirmed}
         if confirmed_codes <= {"R01", "R02"}:
             return True, "yolo_coal_visual_verify"
+        if os.getenv("MINE_VLM_VERIFY_ALL") == "1":
+            return True, "yolo_full_vlm_verify"
         return False, "yolo_confirmed_fastpath"
     greys = yolo_out.get("grey_detections") or []
     if greys:
@@ -622,11 +643,13 @@ def run_vision_pipeline(
             reason_txt = raw_coal["reason"].strip()
             obs_txt = (raw_coal.get("visual_observations") or reason_txt).strip()
             if verdict == "CLEAR":
-                high_coal_cnt = sum(
-                    1
+                high_coal_dets = [
+                    d
                     for d in (yolo_out.get("detections") or [])
                     if d.get("name") == "large_coal"
-                )
+                ]
+                high_coal_cnt = len(high_coal_dets)
+                max_coal_conf = max((float(d.get("conf") or 0.0) for d in high_coal_dets), default=0.0)
                 if high_coal_cnt >= 3 and "R02" in coal_scoped:
                     vision_obj = {
                         "scene_type": "large_coal",
@@ -649,6 +672,29 @@ def run_vision_pipeline(
                         "cascade_path": "yolo_coal_visual_verify",
                         "yolo_prior": compact_yolo_summary(yolo_out),
                         "arbitration_notes": ["YOLO 检出 ≥3 处大块煤（疑似高危 R02），与 VLM 复核结论冲突，已转存疑待人工二元仲裁"],
+                    }
+                elif 1 <= high_coal_cnt <= 2 and "R01" in coal_scoped and max_coal_conf >= 0.65:
+                    vision_obj = {
+                        "scene_type": "large_coal",
+                        "scene_route": scene_route,
+                        "has_conveyor_coal": True,
+                        "has_guard_plates": False,
+                        "miner_count": 0,
+                        "visual_observations": obs_txt,
+                        "risks": [
+                            {
+                                "code": "R01",
+                                "evidence": f"YOLO 高置信检出 {high_coal_cnt} 处大块煤候选（最高置信度 {max_coal_conf:.2f}），VLM 判无显著大块煤，双模型冲突待人工确认",
+                                "confidence": "low",
+                                "bboxes": coal_boxes,
+                                "bbox_source": "yolo",
+                            }
+                        ],
+                        "uncertain": True,
+                        "summary": f"双模型冲突（YOLO 高置信 {max_coal_conf:.2f} / VLM 判无显著大块煤），待人工复核",
+                        "cascade_path": "yolo_coal_visual_verify",
+                        "yolo_prior": compact_yolo_summary(yolo_out),
+                        "arbitration_notes": [f"YOLO 高置信检出大块煤（{max_coal_conf:.2f}≥0.65），与 VLM 复核结论冲突，已转存疑待人工二元仲裁"],
                     }
                 else:
                     vision_obj = {
@@ -947,22 +993,33 @@ def arbitrate_vision(vision: dict, codes: list[str]) -> dict:
     return result
 
 
-def ask(prompt: str, image: str | None = None, agent_role: str = "vision") -> str:
-    """Call OpenAI-compatible Chat Completions endpoint for the specified agent role."""
-    cfg = get_model_config(agent_role)
-    if not cfg["key"]:
-        raise RuntimeError(f"未配置 {agent_role} 模型 API Key")
-    content = prompt
+def _build_chat_messages(prompt: str, image: str | None, agent_role: str) -> list[dict]:
+    """Isolate system instructions from untrusted roster/evidence JSON payload on dispatch calls."""
+    if not image and agent_role == "dispatch" and "输入数据：" in prompt:
+        sys_part, user_part = prompt.split("输入数据：", 1)
+        return [
+            {"role": "system", "content": sys_part.strip()},
+            {"role": "user", "content": "输入数据：\n" + user_part.strip()},
+        ]
+    content: str | list[dict] = prompt
     if image:
         content = [
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": image}},
         ]
+    return [{"role": "user", "content": content}]
+
+
+def ask(prompt: str, image: str | None = None, agent_role: str = "vision") -> str:
+    """Call OpenAI-compatible Chat Completions endpoint for the specified agent role."""
+    cfg = get_model_config(agent_role)
+    if not cfg["key"]:
+        raise RuntimeError(f"未配置 {agent_role} 模型 API Key")
     body = {
         "model": cfg["model"],
         "temperature": 0.1,
         "max_tokens": 1000,
-        "messages": [{"role": "user", "content": content}],
+        "messages": _build_chat_messages(prompt, image, agent_role),
     }
     if os.getenv("MINE_JSON_MODE") == "1":
         body["response_format"] = {"type": "json_object"}
@@ -1071,7 +1128,8 @@ def make_cache_key(
     edge = max_edge if max_edge is not None else _get_max_edge()
     rm = router_model or model
     ym = (yolo_mode or "vlm_only").strip().lower()
-    ytag = f"|{ym}:{DETECTOR_VERSION}" if ym != "vlm_only" else ""
+    va = ":va1" if (ym == "hybrid" and os.getenv("MINE_VLM_VERIFY_ALL") == "1") else ""
+    ytag = f"|{ym}:{DETECTOR_VERSION}{va}" if ym != "vlm_only" else ""
     return f"{sha256}|{','.join(sorted(codes))}|{rm}->{model}|{PROMPT_VERSION}|{PREPROCESS_VERSION}|{edge}|{int(enhance)}{ytag}"
 
 
@@ -1235,10 +1293,15 @@ def route(
     if pick is None and candidates:
         pick = candidates[0]
 
-    # Merge deterministic parent departments with any valid string departments from model output.
+    # Strictly whitelist model_notify against valid parent departments in the roster to prevent LLM hallucinations.
+    valid_depts = _valid_parent_departments(all_people, allow_command_center=all_staff_busy)
     model_notify = []
     if raw and isinstance(raw.get("notify_departments"), list):
-        model_notify = [d for d in raw["notify_departments"] if isinstance(d, str)]
+        model_notify = [
+            d.strip()
+            for d in raw["notify_departments"]
+            if isinstance(d, str) and d.strip() in valid_depts
+        ]
     final_notify = _unique_nonempty(notify_departments + model_notify)
 
     if all_staff_busy:
@@ -1335,10 +1398,15 @@ def config():
 
 @app.get("/orders")
 def history():
+    raw_limit = (request.args.get("limit") or "").strip()
     with closing(db()) as con:
-        return jsonify(
-            [json.loads(r[0]) for r in con.execute("SELECT data FROM orders ORDER BY rowid DESC")]
-        )
+        if raw_limit.isdigit() and int(raw_limit) > 0:
+            rows = con.execute(
+                "SELECT data FROM orders ORDER BY rowid DESC LIMIT ?", (int(raw_limit),)
+            ).fetchall()
+        else:
+            rows = con.execute("SELECT data FROM orders ORDER BY rowid DESC").fetchall()
+    return jsonify([json.loads(r[0]) for r in rows])
 
 
 @app.post("/roster/preview")
@@ -1487,47 +1555,77 @@ def arbitrate_order():
     }
 
     if not demo:
-        with closing(db()) as con, con:
-            existing_row = None
-            if ticket:
-                existing_row = con.execute(
-                    "SELECT data FROM orders WHERE id = ?", (ticket,)
-                ).fetchone()
-            if existing_row:
-                order_doc = json.loads(existing_row[0])
-                order_doc["arbitration"] = record
-                if action == "reject" or (action == "override" and not risk_code):
-                    order_doc["rejected"] = True
-                elif action == "override" and risk_code:
-                    order_doc["superseded"] = True
-                con.execute(
-                    "UPDATE orders SET data = ? WHERE id = ?",
-                    (json.dumps(order_doc, ensure_ascii=False), ticket),
-                )
-            if persist_order and action == "override" and dispatch_order and dispatch_order.get("ticket"):
-                new_ticket = dispatch_order["ticket"]
-                con.execute(
-                    "INSERT INTO orders (id, data, batch_id) VALUES (?, ?, ?)",
-                    (
-                        new_ticket,
-                        json.dumps(
-                            {
-                                "file": file_name,
-                                "day": day_str,
-                                "order": dispatch_order,
-                                "arbitration": record,
-                            },
-                            ensure_ascii=False,
+        with closing(db()) as con:
+            con.isolation_level = None
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                existing_row = None
+                if ticket:
+                    existing_row = con.execute(
+                        "SELECT data FROM orders WHERE id = ?", (ticket,)
+                    ).fetchone()
+                if existing_row:
+                    order_doc = json.loads(existing_row[0])
+                    order_doc["arbitration"] = record
+                    if action == "reject" or (action == "override" and not risk_code):
+                        order_doc["rejected"] = True
+                    elif action == "override" and risk_code:
+                        order_doc["superseded"] = True
+                    con.execute(
+                        "UPDATE orders SET data = ? WHERE id = ?",
+                        (json.dumps(order_doc, ensure_ascii=False), ticket),
+                    )
+                if persist_order and action == "override" and dispatch_order and dispatch_order.get("ticket"):
+                    new_ticket = dispatch_order["ticket"]
+                    con.execute(
+                        "INSERT INTO orders (id, data, batch_id) VALUES (?, ?, ?)",
+                        (
+                            new_ticket,
+                            json.dumps(
+                                {
+                                    "file": file_name,
+                                    "day": day_str,
+                                    "order": dispatch_order,
+                                    "arbitration": record,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            "",
                         ),
-                        "",
-                    ),
+                    )
+                con.execute(
+                    "INSERT INTO arbitrations (id, created_at, data) VALUES (?, ?, ?)",
+                    (arb_id, now_iso, json.dumps(record, ensure_ascii=False)),
                 )
-            con.execute(
-                "INSERT INTO arbitrations (id, created_at, data) VALUES (?, ?, ?)",
-                (arb_id, now_iso, json.dumps(record, ensure_ascii=False)),
-            )
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
 
     return jsonify(record)
+
+
+_CAMERA_PREFIX_RE = re.compile(
+    r"^(?:cam|camera|face|workface|机位|采面|巷道)[-_]?[A-Za-z0-9\u4e00-\u9fa5]+(?=[-_])",
+    re.I,
+)
+
+
+def _extract_camera_scope(ev: dict, fname: str) -> str:
+    """Resolve camera / workface scope so distinct mine locations never swallow each other's alerts."""
+    explicit = str(ev.get("camera_id") or "").strip()
+    if explicit:
+        return explicit
+    norm = fname.replace("\\", "/").strip("/")
+    if "/" in norm:
+        parent = norm.rsplit("/", 1)[0].strip()
+        if parent:
+            return parent
+    base = Path(norm).stem
+    m = _CAMERA_PREFIX_RE.match(base)
+    if m:
+        return m.group(0).lower()
+    return "default"
 
 
 def bus_arbitrate_and_dispatch(
@@ -1536,15 +1634,16 @@ def bus_arbitrate_and_dispatch(
     day_str: str,
     demo: bool = False,
 ) -> dict:
-    """Two-stage batch scheduler: bus dedup/merge/priority preemption -> multi-role Todo dispatch."""
+    """Two-stage batch scheduler: camera-scoped bus dedup/merge/priority preemption -> multi-role Todo dispatch."""
     bus_logs: list[dict] = []
     uncertain_files: list[str] = []
-    raw_by_code: dict[str, list[dict]] = {}
+    raw_by_scope_code: dict[tuple[str, str], list[dict]] = {}
 
     for idx, ev in enumerate(events or []):
         if not isinstance(ev, dict):
             continue
         fname = str(ev.get("file") or f"frame_{idx + 1}").strip()
+        scope = _extract_camera_scope(ev, fname)
         agent1 = ev.get("agent1") if isinstance(ev.get("agent1"), dict) else None
         error = ev.get("error")
         human = ev.get("human_decision") if isinstance(ev.get("human_decision"), dict) else None
@@ -1556,9 +1655,10 @@ def bus_arbitrate_and_dispatch(
                 continue
             if h_code in RISKS:
                 info = RISKS[h_code]
-                raw_by_code.setdefault(h_code, []).append(
+                raw_by_scope_code.setdefault((scope, h_code), []).append(
                     {
                         "code": h_code,
+                        "scope": scope,
                         "file": fname,
                         "evidence": h_note or info["positive"],
                         "bboxes": [],
@@ -1583,9 +1683,10 @@ def bus_arbitrate_and_dispatch(
             c = str(item.get("code") or "").strip()
             if c not in RISKS:
                 continue
-            raw_by_code.setdefault(c, []).append(
+            raw_by_scope_code.setdefault((scope, c), []).append(
                 {
                     "code": c,
+                    "scope": scope,
                     "file": fname,
                     "evidence": str(item.get("evidence") or RISKS[c]["positive"]).strip(),
                     "bboxes": normalize_bboxes(item),
@@ -1595,50 +1696,44 @@ def bus_arbitrate_and_dispatch(
                 }
             )
 
-    # Step B: near-class upgrade merges
-    if "R01" in raw_by_code and "R02" in raw_by_code:
-        merged = raw_by_code.pop("R01") + raw_by_code["R02"]
-        raw_by_code["R02"] = merged
-        n_files = len(_unique_nonempty([e["file"] for e in merged]))
-        bus_logs.append(
-            {
-                "type": "merge_upgrade",
-                "result_code": "R02",
-                "message": f"近类合并：同批检出 R01 与 R02，已合并升级为高风险 R02（共 {n_files} 张图）",
-            }
-        )
+    # Step B: same-camera near-class upgrade for coal blockage (R01 + R02 -> R02).
+    # Note: R03 + R04 -> R05 is strictly a SINGLE-IMAGE compound condition per risks.json
+    # (already enforced by single-frame arbitrate_vision) and must NOT be fabricated across separate images.
+    scopes_seen = sorted({sc for sc, _ in raw_by_scope_code.keys()})
+    has_multi_scopes = len(scopes_seen) > 1 or (scopes_seen and scopes_seen != ["default"])
+    for sc in scopes_seen:
+        if (sc, "R01") in raw_by_scope_code and (sc, "R02") in raw_by_scope_code:
+            merged = raw_by_scope_code.pop((sc, "R01")) + raw_by_scope_code[(sc, "R02")]
+            raw_by_scope_code[(sc, "R02")] = merged
+            n_files = len(_unique_nonempty([e["file"] for e in merged]))
+            scope_tag = f"（机位 {sc}）" if sc != "default" else ""
+            bus_logs.append(
+                {
+                    "type": "merge_upgrade",
+                    "camera_scope": sc,
+                    "result_code": "R02",
+                    "message": f"近类合并{scope_tag}：同机位检出 R01 与 R02，已合并升级为高风险 R02（共 {n_files} 张图）",
+                }
+            )
 
-    if ("R05" in raw_by_code and ("R03" in raw_by_code or "R04" in raw_by_code)) or (
-        "R03" in raw_by_code and "R04" in raw_by_code
-    ):
-        merged = []
-        for k in ("R03", "R04", "R05"):
-            if k in raw_by_code:
-                merged.extend(raw_by_code.pop(k))
-        raw_by_code["R05"] = merged
-        n_files = len(_unique_nonempty([e["file"] for e in merged]))
-        bus_logs.append(
-            {
-                "type": "merge_upgrade",
-                "result_code": "R05",
-                "message": f"近类合并：护帮板一般异常与 90° 异常合并升级为高风险 R05（共 {n_files} 张图）",
-            }
-        )
-
-    # Same-class deduplication
+    # Same-camera, same-class deduplication (distinct camera scopes stay independent!)
     incidents: list[dict] = []
-    for code, entries in raw_by_code.items():
+    for (scope, code), entries in raw_by_scope_code.items():
         info = RISKS[code]
         files = _unique_nonempty([e["file"] for e in entries])
         first_idx = min(e["scan_idx"] for e in entries)
+        inc_key = f"{scope}:{code}" if has_multi_scopes else code
         if len(files) > 1:
+            scope_tag = f"（机位 {scope}）" if scope != "default" else ""
             bus_logs.append(
                 {
                     "type": "dedup",
+                    "camera_scope": scope,
                     "code": code,
+                    "incident_key": inc_key,
                     "files": files,
                     "message": (
-                        f"同类去重：{code} {info['name']} 在 {len(files)} 张图中重复出现，"
+                        f"同类去重{scope_tag}：{code} {info['name']} 在 {len(files)} 张同机位图中重复出现，"
                         f"合并为 1 条主工单，拦截 {len(files) - 1} 次重复派单"
                     ),
                 }
@@ -1650,6 +1745,8 @@ def bus_arbitrate_and_dispatch(
                 all_boxes.append(b)
         incidents.append(
             {
+                "incident_key": inc_key,
+                "camera_scope": scope,
                 "code": code,
                 "name": info["name"],
                 "level": info["level"],
@@ -1718,6 +1815,7 @@ def bus_arbitrate_and_dispatch(
         pool = [p for p in cands if p["id"] not in exclude_ids] or cands
         return min(pool, key=lambda p: (len(person_todos[p["id"]]), roster_order.get(p["id"], 999)))
 
+    valid_batch_depts = _valid_parent_departments(all_people)
     dispatch_cfg = get_model_config("dispatch")
 
     def _call_agent2_incident(inc_obj: dict, role_plans: list[dict]):
@@ -1875,7 +1973,11 @@ def bus_arbitrate_and_dispatch(
                 if isinstance(a, dict) and isinstance(a.get("role"), str) and isinstance(a.get("id"), str):
                     model_picks[a["role"]] = a["id"]
             if isinstance(raw_model.get("notify_departments"), list):
-                model_notify = [d for d in raw_model["notify_departments"] if isinstance(d, str)]
+                model_notify = [
+                    d.strip()
+                    for d in raw_model["notify_departments"]
+                    if isinstance(d, str) and d.strip() in valid_batch_depts
+                ]
             agent2_reason = (raw_model.get("reason") or "").strip()
             action_plan = (raw_model.get("action_plan") or "").strip()
 
@@ -1949,6 +2051,8 @@ def bus_arbitrate_and_dispatch(
             assignment = {
                 "seq": seq,
                 "ticket": ticket,
+                "incident_key": inc["incident_key"],
+                "camera_scope": inc["camera_scope"],
                 "code": code,
                 "name": info["name"],
                 "level": info["level"],
@@ -2098,22 +2202,30 @@ def update_order_status(ticket: str):
     if not isinstance(payload, dict) or not isinstance(payload.get("completed"), bool):
         return "请求体必须包含布尔字段 completed", 400
     completed = payload["completed"]
-    with closing(db()) as con, con:
-        row = con.execute("SELECT data FROM orders WHERE id = ?", (ticket,)).fetchone()
-        if not row:
-            return jsonify(ok=False, persisted=False, ticket=ticket), 404
-        doc = json.loads(row[0])
-        order_obj = doc.get("order")
-        if isinstance(order_obj, dict):
-            order_obj["completed"] = completed
-            order_obj["status"] = (
-                "completed" if completed else ("queued" if order_obj.get("is_queued") else "in_progress")
+    with closing(db()) as con:
+        con.isolation_level = None
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            row = con.execute("SELECT data FROM orders WHERE id = ?", (ticket,)).fetchone()
+            if not row:
+                con.execute("ROLLBACK")
+                return jsonify(ok=False, persisted=False, ticket=ticket), 404
+            doc = json.loads(row[0])
+            order_obj = doc.get("order")
+            if isinstance(order_obj, dict):
+                order_obj["completed"] = completed
+                order_obj["status"] = (
+                    "completed" if completed else ("queued" if order_obj.get("is_queued") else "in_progress")
+                )
+                doc["order"] = order_obj
+            con.execute(
+                "UPDATE orders SET data = ? WHERE id = ?",
+                (json.dumps(doc, ensure_ascii=False), ticket),
             )
-            doc["order"] = order_obj
-        con.execute(
-            "UPDATE orders SET data = ? WHERE id = ?",
-            (json.dumps(doc, ensure_ascii=False), ticket),
-        )
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
     return jsonify(ok=True, persisted=True, ticket=ticket, completed=completed)
 
 

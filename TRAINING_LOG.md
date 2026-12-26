@@ -97,8 +97,13 @@
 
 - **`v4.3-visual-prompted-cascade` 关键升级**：延迟前处理（`quick_inspect_image` + `encode_for_vlm` + RGB 直推 YOLO，`yolo_only` 60 图耗时由 `30.0 s` 降至 **`9.2 s`**，`hybrid` YOLO 均值 **`102.2 ms/张`**）；新增大块煤红框叠加 VLM 视觉提示复核（`yolo_coal_visual_verify`），将精确匹配提至 **`45/60 (75.0%)`**、精确率 **`83.3%`**、负例特异度 **`91.2%`**（诚实记录：`R01/R02` 召回因提示词偏保守降至 `0/6`，F1 `68.2%`，详见 `PROJECT_DEV_ROADMAP.md` Stage 5）。
 
+- **`v4.3.2` 终审领域安全与合规加固**：
+  1. **机位隔离（Camera-Scoped）总线去重与单帧 `R05` 严格对齐**：不同机位目录/前缀（如 `cam1/` vs `cam2/` 或显式 `camera_id`）独立建单绝不跨机位吞没并发事故；移除批次总线中跨不同图片将 `R03+R04` 误合成为 `R05` 的逻辑（严格对齐 `risks.json` 中 `R05`“同一张图同时出现”定义，仅保留单图内 `R03+R04 → R05`）。
+  2. **高置信大块煤防误杀与外扩红框提示**：`build_visual_prompt_uri()` 红框外扩 `~1%` 像素留白避免压盖煤块轮廓边缘；`yolo_coal_visual_verify` 除 `≥3 框` 高危 `R02` 冲突转人审外，新增 `1–2 框且 YOLO max_conf ≥ 0.65` 高置信 `R01` 冲突保护，杜绝高置信单块大煤被保守 VLM 静默抹除；支持可选 `MINE_VLM_VERIFY_ALL=1` 对非大块煤检出帧也强制执行云端 VLM 复核输出原始 JSON。
+  3. **白名单防幻觉、角色否定词防护与并发加固**：对 Agent 2 返回的 `notify_departments` 增补值班表合法上级部门白名单过滤；`matches_role()` / `is_emergency()` 过滤 `非/无/不参与` 否定职务标签；`ask()` 在调度请求上严格分离 `system` 与 `user` 消息角色；`onnxruntime` 限制线程防并发颠簸，SQLite 读改写升级为 `BEGIN IMMEDIATE` 原子写锁。
+
 | 检查项 | 结果 | 覆盖重点 |
 | --- | --- | --- |
-| `python -m unittest -v test_app.py` | **`Ran 22 tests — OK`** | 官方配置、值班表解析与快照、真实值班表应急兜底、`R08` 部门匹配、`<think>` 与重试、互斥/场景一致性仲裁、缓存命中与绕过、CLAHE 与空白帧门控、两阶段路由、4 级满载升级与召回、人工仲裁闭环、`bboxes` 归一化、存疑暂缓派单、总线去重/近类合并/优先级抢占、多职责协同与 Todo 排队、YOLO 离线模式、级联快路径与灰区升级、高置信安全兜底、`v4.2` 合规与 Bug 回归、`v4.3` 延迟前处理与大块煤红框复核 |
+| `python -m unittest -v test_app.py` | **`Ran 23 tests — OK`** | 官方配置、值班表解析与快照、真实值班表应急兜底、`R08` 部门匹配、`<think>` 与重试、互斥/场景一致性仲裁、缓存命中与绕过、CLAHE 与空白帧门控、两阶段路由、4 级满载升级与召回、人工仲裁闭环、`bboxes` 归一化、存疑暂缓派单、机位隔离总线去重/同机位近类合并/单帧 `R05` 边界/优先级抢占、多职责协同与 Todo 排队、YOLO 离线模式、级联快路径与灰区升级、高置信安全兜底、`v4.2` 合规与 Bug 回归、`v4.3` 延迟前处理与大块煤红框复核、`v4.3.2` 多机位防吞单/部门白名单/高置信 `R01` 冲突保护/`MINE_VLM_VERIFY_ALL` |
 | `python check_cases.py` | **`28 passed`** | 8 项官方风险 × 3 场景 + 真实值班表结构与满载升级场景（脱离外部 CSV 独立运行同样 `28 passed`） |
 | `node --check web/main.js` | **exit `0`** | 前端脚本语法校验通过 |

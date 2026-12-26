@@ -673,7 +673,8 @@ function rebuildMergedGroupMap() {
     const files = inc.source_files || []
     if (files.length > 1) {
       seq++
-      mergedGroupMap[inc.code] = {
+      const key = inc.incident_key || inc.code
+      mergedGroupMap[key] = {
         id: seq,
         count: files.length,
         name: `合并组 #${seq}`,
@@ -860,7 +861,7 @@ function updateQueueItem(ref) {
   else if (flags.isFallback) el.classList.add('is-emergency')
   el.classList.toggle('active', ref === selectedRef)
 
-  const grp = (r.bus_incident && mergedGroupMap[r.bus_incident.code]) || null
+  const grp = (r.bus_incident && mergedGroupMap[r.bus_incident.incident_key || r.bus_incident.code]) || null
   if (ref.thumbBadge) {
     ref.thumbBadge.hidden = !grp
     ref.thumbBadge.textContent = grp ? grp.shortBadge : ''
@@ -1336,7 +1337,7 @@ function renderDetailPane() {
   pane.append(head)
 
   if (r.bus_incident && Array.isArray(r.bus_incident.source_files) && r.bus_incident.source_files.length > 1) {
-    const grp = mergedGroupMap[r.bus_incident.code]
+    const grp = mergedGroupMap[r.bus_incident.incident_key || r.bus_incident.code]
     const strip = make('div', '', 'merged-file-strip')
     strip.append(make('span', grp ? `${grp.fullLabel}：` : `合并组（共 ${r.bus_incident.source_files.length} 张）：`))
     for (const fn of r.bus_incident.source_files) {
@@ -1621,7 +1622,7 @@ function renderOverviewPanel() {
         )
         item.append(top)
 
-        const grp = mergedGroupMap[t.code] || null
+        const grp = mergedGroupMap[t.incident_key || t.code] || null
         const notifyTxt = (t.notify_departments && t.notify_departments.length)
           ? ` · 通知 ${t.notify_departments.join('、')}`
           : ''
